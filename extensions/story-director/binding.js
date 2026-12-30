@@ -135,13 +135,57 @@ export function comicRequest(ctx, binding, settings, rerollPanel = null, config)
     };
 }
 
-// Only ST user assets are valid. Do not turn server-supplied strings into arbitrary image requests.
-export function assetUrl(url, video = false) {
+function isAssetUrl(url, video) {
     const format = video
         ? /^\/user\/files\/story-director\/[\w.-]+\.mp4$/
         : /^\/user\/images\/story-director\/[\w-]+\/(?:strip|panel-[123])\.png$/;
-    if (typeof url !== 'string' || !format.test(url)) throw new Error('文件地址无效，请检查漫画工坊的输出目录。');
+    return typeof url === 'string' && format.test(url);
+}
+
+// Only ST user assets are valid. Do not turn server-supplied strings into arbitrary image requests.
+export function assetUrl(url, video = false) {
+    if (!isAssetUrl(url, video)) throw new Error('文件地址无效，请检查漫画工坊的输出目录。');
     return url;
+}
+
+// A job ID alone can survive an incomplete save. Remember which URLs actually
+// reached the gallery, including older results superseded by a reroll.
+function rememberAttachment(info, url) {
+    if (!Array.isArray(info.attachedUrls)) info.attachedUrls = [];
+    if (!info.attachedUrls.includes(url)) info.attachedUrls.push(url);
+}
+
+export function attachmentState(extra, job) {
+    const info = extra?.storyDirector;
+    if (!Array.isArray(info?.jobIds) || !info.jobIds.includes(job.jobId)) return;
+    const url = job.kind === 'video' ? job.result.videoUrl : job.result.stripUrl;
+    if (Array.isArray(extra.media) && extra.media.some(item => item?.url === url)) return 'attached';
+    // Older chats only recorded the latest comic and video URLs.
+    if (info.stripUrl === url || info.videoUrl === url ||
+        (Array.isArray(info.attachedUrls) && info.attachedUrls.includes(url))) return 'deleted';
+}
+
+// ST branches from swipe_info, but its gallery delete edits the live extra only.
+export function syncDeletedMedia(message, deletedUrl) {
+    const snapshot = message?.swipe_info?.[message.swipe_id ?? 0]?.extra;
+    if (!Array.isArray(snapshot?.media) || !snapshot.media.length) return false;
+    const info = branchRecord(message);
+    if (!info || snapshot.storyDirector?.messageUid !== info.messageUid) return false;
+    const extra = message.extra;
+    if (extra.media != null && !Array.isArray(extra.media)) return false;
+    const current = new Set(extra.media?.map(item => item?.url));
+    const removed = snapshot.media.filter(item => !current.has(item?.url) &&
+        (isAssetUrl(item?.url, false) || isAssetUrl(item?.url, true)));
+    if (!removed.length || (deletedUrl && !removed.some(item => item.url === deletedUrl))) return false;
+    for (const { url } of removed) {
+        rememberAttachment(info, url);
+        rememberAttachment(snapshot.storyDirector, url);
+    }
+    for (const key of ['media', 'media_index', 'inline_image']) {
+        if (Object.hasOwn(extra, key)) snapshot[key] = structuredClone(extra[key]);
+        else delete snapshot[key];
+    }
+    return true;
 }
 
 export function attachResult(ctx, job) {
@@ -154,8 +198,8 @@ export function attachResult(ctx, job) {
     const { message } = target;
     const extra = message.extra;
     const info = extra.storyDirector;
-    const recorded = info.jobIds?.includes(jobId);
-    if (recorded && extra.media?.some(item => item.url === url)) return { ...target, added: false };
+    const state = attachmentState(extra, job);
+    if (state) return { ...target, added: false, deleted: state === 'deleted' };
 
     ctx.ensureMessageMediaIsArray(message);
     extra.media ??= [];
@@ -183,6 +227,7 @@ export function attachResult(ctx, job) {
         Object.assign(info, { videoId: result.videoId, videoUrl: url, videoStartedAt: time });
         info.comicId ??= result.comicId;
     }
-    if (!recorded) (info.jobIds ??= []).push(jobId);
+    if (!info.jobIds?.includes(jobId)) (info.jobIds ??= []).push(jobId);
+    rememberAttachment(info, url);
     return { ...target, added };
 }

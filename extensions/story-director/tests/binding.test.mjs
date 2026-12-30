@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-    assetUrl, attachResult, comicRequest, createBinding, defaults, locate, sameTarget, summary,
+    assetUrl, attachResult, comicRequest, createBinding, defaults, locate, sameTarget, summary, syncDeletedMedia,
 } from '../binding.js';
 
 function fixture() {
@@ -251,4 +251,56 @@ test('a partially persisted task repairs the attachment without duplicating its 
     assert.equal(message.extra.media[0].url, job.result.stripUrl);
     assert.deepEqual(message.extra.storyDirector.jobIds, [job.jobId]);
     assert.equal(attachResult(ctx, job).added, false);
+});
+
+test('recovery after reload respects deletion of an older comic and of the last video', () => {
+    const { ctx, job, message } = fixture();
+    const newer = { ...job, jobId: 'sdj-new', startedAt: 200, result: {
+        comicId: 'sdc-new', stripUrl: '/user/images/story-director/sdc-new/strip.png',
+    } };
+    const video = { ...job, jobId: 'sdj-video', kind: 'video', startedAt: 300, result: {
+        comicId: 'sdc-new', videoId: 'sdv-demo', videoUrl: '/user/files/story-director/sdv-demo.mp4',
+    } };
+    for (const result of [job, newer, video]) assert.ok(attachResult(ctx, result).added);
+    message.extra.media.splice(0, 1);
+    ctx.chat = JSON.parse(JSON.stringify(ctx.chat));
+    const extra = ctx.chat[3].extra;
+    const before = structuredClone(extra);
+    assert.equal(attachResult(ctx, job).deleted, true);
+    assert.deepEqual(extra, before);
+
+    delete extra.media;
+    assert.equal(attachResult(ctx, video).deleted, true);
+    assert.equal(attachResult(ctx, newer).deleted, true);
+    assert.equal(extra.media, undefined);
+    assert.deepEqual(extra.storyDirector.jobIds, [job.jobId, newer.jobId, video.jobId]);
+});
+
+test('legacy galleries distinguish a removed result from a new job using the same asset', () => {
+    const { ctx, job, message } = fixture();
+    Object.assign(message.extra.storyDirector, { jobIds: [job.jobId], ...job.result });
+    message.extra.media = [];
+    assert.equal(attachResult(ctx, job).deleted, true);
+    assert.deepEqual(message.extra.media, []);
+    assert.ok(attachResult(ctx, { ...job, jobId: 'sdj-new' }).added);
+    assert.equal(message.extra.media.length, 1);
+});
+
+test('deletion sync ignores unrelated URLs, inherited branches and mismatched swipe identities', () => {
+    const { ctx, job, message } = fixture();
+    attachResult(ctx, job);
+    const swipe = { extra: structuredClone(message.extra) };
+    message.swipe_info = [{}, swipe];
+    const before = structuredClone(swipe);
+    assert.equal(syncDeletedMedia(message, job.result.stripUrl), false);
+    message.extra.media = [];
+    assert.equal(syncDeletedMedia(message, '/sound.ogg'), false);
+    message.swipe_id = 2;
+    message.swipe_info.push(structuredClone(swipe));
+    assert.equal(syncDeletedMedia(message, job.result.stripUrl), false);
+    assert.deepEqual(message.swipe_info[2], before);
+    message.swipe_id = 1;
+    message.extra.storyDirector.messageUid = 'other';
+    assert.equal(syncDeletedMedia(message), false);
+    assert.deepEqual(swipe, before);
 });

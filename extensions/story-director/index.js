@@ -1,7 +1,9 @@
 import { syncMesToSwipe } from '../../../../script.js';
 import { IMAGE_OVERSWIPE, SCROLL_BEHAVIOR } from '../../../constants.js';
 import { api, ApiError, chinese } from './api.js';
-import { attachResult, branchRecord, comicRequest, createBinding, defaults, locate, sameTarget } from './binding.js';
+import {
+    attachmentState, attachResult, branchRecord, comicRequest, createBinding, defaults, locate, sameTarget, syncDeletedMedia,
+} from './binding.js';
 import { createProgress, decorate, mountControls, openStudio, showIssue } from './ui.js';
 import { fallbackCapabilities, mediaInlined, reconcile, turnOffInlining, validCapabilities } from './config.js';
 
@@ -216,7 +218,7 @@ async function choosePanel(row) {
 
 // ST can resolve a skipped or failed save without a result or a success event.
 // Verify the original chat on disk, including the attachment on recovery retries.
-async function saveVerified(ctx, binding, message, signal, job) {
+async function saveVerified(ctx, binding, message, signal, job, expected = 'attached') {
     let timer;
     try {
         const timeout = new Promise(resolve => { timer = setTimeout(() => resolve(false), 60000); });
@@ -229,13 +231,10 @@ async function saveVerified(ctx, binding, message, signal, job) {
         const matches = extra => {
             const info = extra?.storyDirector;
             if (info?.messageUid !== binding.messageUid) return false;
-            if (!job) return true;
-            const url = job.kind === 'video' ? job.result.videoUrl : job.result.stripUrl;
-            return Array.isArray(info.jobIds) && info.jobIds.includes(job.jobId) &&
-                Array.isArray(extra.media) && extra.media.some(item => item?.url === url);
+            return !job || attachmentState(extra, job) === expected;
         };
-        const swipe = saved.swipe_info?.[saved.swipe_id];
-        return matches(saved.extra) && (!swipe || matches(swipe.extra));
+        const swipe = saved.swipe_info?.[saved.swipe_id ?? 0];
+        return matches(message.extra) && matches(saved.extra) && (!swipe || matches(swipe.extra));
     } catch (error) {
         if (!signal.aborted) console.warn('[story-director] Chat save verification failed', error?.name);
         return false;
@@ -358,11 +357,12 @@ async function finish(task) {
         toastr.info('作品已完成，回到原聊天和原分支后会自动挂载。');
         return;
     }
-    const { index, message, added } = attached;
-    syncMesToSwipe(index);
+    const { index, message, added, deleted } = attached;
+    if (deleted) syncDeletedMedia(message);
+    else syncMesToSwipe(index);
     const row = rowFor(index);
     if (row && added) ctx.appendMediaToMessage(message, jQuery(row), SCROLL_BEHAVIOR.KEEP);
-    if (!await saveVerified(ctx, job.binding, message, signal, job)) {
+    if (!await saveVerified(ctx, job.binding, message, signal, job, deleted ? 'deleted' : 'attached')) {
         if (!signal.aborted) scheduleRecovery();
         return;
     }
@@ -378,6 +378,7 @@ async function finish(task) {
     api.ack(job.jobId, signal).catch(() => {
         if (!signal.aborted) scheduleRecovery();
     });
+    if (deleted) return;
     if (view?.dialog.open) {
         if (job.kind === 'video') view.dialog.close();
         else {
@@ -486,10 +487,11 @@ async function recover() {
 
 function refreshChat() {
     renderRows();
-    if (settings.enabled) {
-        refreshHealth();
-        recover();
-    }
+    if (!settings.enabled) return;
+    // Older saves can still have a stale swipe even if the server has no pending jobs.
+    for (const message of context().chat) syncDeletedMedia(message);
+    refreshHealth();
+    recover();
 }
 
 document.getElementById('image_overswipe')?.addEventListener('input', () => { delete settings.previousOverswipe; });
@@ -497,6 +499,11 @@ document.getElementById('openai_media_inlining')?.addEventListener('input', () =
 eventSource.on(eventTypes.SETTINGS_UPDATED, controls.refresh);
 eventSource.on(eventTypes.APP_READY, refreshChat);
 eventSource.on(eventTypes.CHAT_CHANGED, refreshChat);
+// ST emits the URL after removing media from the message and before saving the chat.
+eventSource.on(eventTypes.MEDIA_ATTACHMENT_DELETED, url => {
+    if (!settings.enabled || !url) return;
+    for (const message of context().chat) syncDeletedMedia(message, url);
+});
 eventSource.on(eventTypes.MESSAGE_RECEIVED, (index, type) => {
     if (!settings.enabled || type !== 'swipe') return;
     const message = context().chat[index];
@@ -521,11 +528,25 @@ for (const type of [eventTypes.MORE_MESSAGES_LOADED, eventTypes.CHARACTER_MESSAG
 }
 window.addEventListener('online', () => { syncCapabilities(); refreshChat(); });
 // ST can insert a copied message without emitting a render event. Ignore streaming text changes.
+const chatElement = document.getElementById('chat');
 new MutationObserver(records => {
-    if (settings.enabled && records.some(record => Array.from(record.addedNodes).some(node => node.matches?.('.mes')))) {
-        renderRows();
+    if (!settings.enabled) return;
+    let changed = false;
+    let inserted = false;
+    for (const { target, addedNodes, removedNodes } of records) {
+        if (target === chatElement) {
+            inserted ||= Array.from(addedNodes).some(node => node.matches?.('.mes'));
+            continue;
+        }
+        // Keeping the server file skips MEDIA_ATTACHMENT_DELETED. ST redraws
+        // the gallery after its save, so persist a corrected snapshot once.
+        if (!removedNodes.length || !target.matches?.('.mes_media_wrapper')) continue;
+        const row = target.closest('.mes[mesid]');
+        if (row?.isConnected && syncDeletedMedia(context().chat[Number(row.getAttribute('mesid'))])) changed = true;
     }
-}).observe(document.getElementById('chat'), { childList: true });
+    if (changed) context().saveChat().catch(() => toastr.warning(context().t`Chat could not be saved`));
+    if (inserted) renderRows();
+}).observe(chatElement, { childList: true, subtree: true });
 setInterval(() => {
     for (const task of tasks.values()) update(task);
 }, 1000);

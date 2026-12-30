@@ -10,6 +10,7 @@ const { parseDocument } = require('htmlparser2');
 const { parse: parseCss } = require('@adobe/css-tools');
 import { validate } from '../../../plugins/story-director/contract.mjs';
 import { api, ApiError } from '../api.js';
+import { attachResult } from '../binding.js';
 import { fallbackCapabilities } from '../config.js';
 import { createProgress, openStudio, showIssue } from '../ui.js';
 
@@ -290,10 +291,16 @@ async function extension(t, caps = fallbackCapabilities, extensionSettings = {})
         renderExtensionTemplateAsync: async () => html, saveSettingsDebounced: t.mock.fn(),
     };
     const storage = new Map();
+    let observeChat;
     Object.assign(globalThis, {
         window: new EventTarget(), SillyTavern: { getContext: () => ctx },
         toastr: { success() {}, warning() {}, info() {} },
-        MutationObserver: class { observe() {} },
+        MutationObserver: class {
+            constructor(callback) { this.callback = callback; }
+            observe(target, options) {
+                if (target === doc.getElementById('chat') && options.childList && options.subtree) observeChat = this.callback;
+            }
+        },
         sessionStorage: { getItem: key => storage.get(key), setItem: (k,v) => storage.set(k,v), removeItem: k => storage.delete(k) },
     });
     t.mock.method(globalThis, 'setInterval', () => {});
@@ -320,7 +327,7 @@ async function extension(t, caps = fallbackCapabilities, extensionSettings = {})
         for (const key of ['document','window','SillyTavern','toastr','MutationObserver','sessionStorage']) delete globalThis[key];
     });
     await flush();
-    return { doc, ctx, events, storage };
+    return { doc, ctx, events, storage, observeChat };
 }
 
 const rpbizkit = 'rpbizkit-gemma4-v2-q8';
@@ -582,6 +589,126 @@ test('silent saves keep completions pending until UID, job and media are all on 
     assert.equal(ack.mock.callCount(), 1);
     assert.equal(ctx.chat[0].extra.media.length, 1);
     assert.equal(api.pending.mock.callCount(), 3);
+});
+
+function attachedGallery(ctx) {
+    const binding = { chatId: 'original', messageUid: 'uid', characterAvatar: 'a.png', swipeId: 0 };
+    const job = { jobId: 'sdj-image', binding, state: 'completed', kind: 'comic',
+        result: { comicId: 'sdc-image', stripUrl: '/user/images/story-director/sdc-image/strip.png' } };
+    const message = ctx.chat[0];
+    ctx.ensureMessageMediaIsArray = () => {};
+    message.extra.media = [{ type: 'audio', url: '/sound.ogg' }];
+    assert.ok(attachResult(ctx, job).added);
+    const snapshot = structuredClone(message.extra);
+    snapshot.other = 'preserved';
+    const sibling = structuredClone(snapshot);
+    sibling.storyDirector.messageUid = 'another';
+    Object.assign(message, { mes: 'first', swipe_id: 0, swipes: ['first', 'second'],
+        swipe_info: [{ extra: snapshot }, { extra: sibling }] });
+    return { job, message, snapshot, sibling };
+}
+
+test('deleting an unacknowledged image updates only the active swipe and recovery verifies removal before ACK', async t => {
+    const { ctx, events } = await extension(t);
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const { job, message, snapshot, sibling } = attachedGallery(ctx);
+    const other = structuredClone(sibling);
+    let disk = structuredClone(ctx.chat);
+    ctx.saveChat = async () => {};
+    api.pending.mock.mockImplementation(async () => ({ jobs: [job] }));
+    api.savedChat.mock.mockImplementation(async () => disk);
+    const ack = t.mock.method(api, 'ack', async () => ({}));
+    const success = t.mock.method(toastr, 'success');
+    message.extra.media.splice(1, 1);
+    message.extra.media_index = 0;
+    events.emit('MEDIA_ATTACHMENT_DELETED', job.result.stripUrl);
+    assert.deepEqual(snapshot.media, message.extra.media);
+    assert.notEqual(snapshot.media, message.extra.media);
+    assert.equal(snapshot.media_index, 0);
+    assert.equal(snapshot.other, 'preserved');
+    assert.deepEqual(sibling, other);
+
+    ctx.chat = structuredClone(ctx.chat);
+    events.emit('APP_READY');
+    await flush();
+    assert.deepEqual(ctx.chat[0].extra.media, [{ type: 'audio', url: '/sound.ogg' }]);
+    assert.equal(ack.mock.callCount(), 0);
+    disk[0].extra = structuredClone(ctx.chat[0].extra);
+    t.mock.timers.tick(5000);
+    await flush();
+    assert.equal(ack.mock.callCount(), 0);
+    disk = structuredClone(ctx.chat);
+    t.mock.timers.tick(5000);
+    await flush();
+    assert.equal(ack.mock.callCount(), 1);
+    assert.equal(ack.mock.calls[0].arguments[0], job.jobId);
+    assert.equal(success.mock.callCount(), 0);
+});
+
+test('delete all without deleting server files also clears the swipe used to create a branch', async t => {
+    const { ctx, doc, observeChat } = await extension(t);
+    const { message, snapshot, sibling } = attachedGallery(ctx);
+    const other = structuredClone(sibling);
+    ctx.saveChat = t.mock.fn(async () => {});
+    doc.querySelector('#chat').insertAdjacentHTML('beforeend',
+        '<div class="mes" mesid="0"><div class="mes_media_wrapper"></div></div>');
+    const wrapper = doc.querySelector('.mes_media_wrapper');
+    wrapper.closest = () => wrapper.parentNode;
+    wrapper.matches = selector => selector === '.mes_media_wrapper';
+    delete message.extra.media;
+    delete message.extra.inline_image;
+    const removal = { target: wrapper, removedNodes: [new Element('div')], addedNodes: [] };
+    observeChat([removal]);
+    await flush();
+    const branch = structuredClone(message.swipe_info[message.swipe_id].extra);
+    assert.equal(branch.media, undefined);
+    assert.deepEqual(branch.storyDirector, message.extra.storyDirector);
+    assert.equal(snapshot.other, 'preserved');
+    assert.deepEqual(sibling, other);
+    observeChat([removal]);
+    await flush();
+    assert.equal(ctx.saveChat.mock.callCount(), 1);
+});
+
+test('loading an older chat repairs the active snapshot without a pending job or a deletion event', async t => {
+    const { ctx, events } = await extension(t);
+    const { message, snapshot, sibling } = attachedGallery(ctx);
+    for (const extra of [message.extra, snapshot]) delete extra.storyDirector.attachedUrls;
+    message.extra.media = [];
+    events.emit('CHAT_CHANGED');
+    await flush();
+    assert.deepEqual(snapshot.media, []);
+    assert.equal(sibling.media.length, 2);
+    assert.equal(api.pending.mock.callCount(), 1);
+});
+
+test('deleting a video while its save is being verified prevents a stale ACK and a second attachment', async t => {
+    const { ctx, events } = await extension(t);
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const binding = { chatId: 'original', messageUid: 'uid', characterAvatar: 'a.png', swipeId: 0 };
+    const job = { jobId: 'sdj-clip', binding, state: 'completed', kind: 'video',
+        result: { comicId: 'sdc-image', videoId: 'sdv-clip', videoUrl: '/user/files/story-director/sdv-clip.mp4' } };
+    const read = Promise.withResolvers();
+    ctx.saveChat = async () => {};
+    ctx.ensureMessageMediaIsArray = t.mock.fn();
+    api.pending.mock.mockImplementation(async () => ({ jobs: [job] }));
+    api.savedChat.mock.mockImplementationOnce(() => read.promise);
+    const ack = t.mock.method(api, 'ack', async () => ({}));
+    events.emit('APP_READY');
+    await flush();
+    const old = structuredClone(ctx.chat);
+    assert.equal(old[0].extra.media[0].url, job.result.videoUrl);
+    delete ctx.chat[0].extra.media;
+    events.emit('MEDIA_ATTACHMENT_DELETED', job.result.videoUrl);
+    read.resolve(old);
+    await flush();
+    assert.equal(ack.mock.callCount(), 0);
+    ctx.chat = structuredClone(ctx.chat);
+    t.mock.timers.tick(5000);
+    await flush();
+    assert.equal(ack.mock.callCount(), 1);
+    assert.equal(ctx.chat[0].extra.media, undefined);
+    assert.equal(ctx.ensureMessageMediaIsArray.mock.callCount(), 1);
 });
 
 test('a missing saved UID blocks submission and broken successful POST responses trigger lookup only', async t => {
