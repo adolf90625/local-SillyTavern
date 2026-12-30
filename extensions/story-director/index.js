@@ -276,36 +276,73 @@ function hasLegacyMedia(extra) {
         ['file', 'image', 'video'].some(key => Object.prototype.propertyIsEnumerable.call(extra, key)));
 }
 
+const isPlainObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+
+function completeSwipes(message) {
+    return Array.isArray(message?.swipes) && typeof message.swipe_id === 'number' &&
+        Array.isArray(message.swipe_info) && message.swipes.every((text, i) =>
+            typeof text === 'string' && isPlainObject(message.swipe_info[i]));
+}
+
+// Rendering runs ensureSwipes and, only after a repair, syncMesToSwipe.
+// Reproduce that transition on a saved copy, never on the live chat.
+function backfillSwipes(ctx, message) {
+    if (!Array.isArray(message.swipes)) message.swipes = [message.mes ?? ''];
+    if (typeof message.swipe_id !== 'number') message.swipe_id = 0;
+    if (!Array.isArray(message.swipe_info)) message.swipe_info = [];
+    const { swipes, swipe_info, swipe_id, send_date, gen_started, gen_finished } = message;
+    const dates = { send_date, gen_started, gen_finished };
+    for (let i = 0; i < swipes.length; i++) {
+        if (typeof swipes[i] !== 'string') swipes[i] = '';
+        if (!isPlainObject(swipe_info[i])) swipe_info[i] = { ...dates, extra: {} };
+    }
+    if (typeof swipes[swipe_id] !== 'string') return;
+    // A pristine greeting keeps the original macros in its candidate text.
+    if (ctx.chatMetadata?.tainted || ctx.chat.length > 1) swipes[swipe_id] = message.mes;
+    Object.assign(swipe_info[swipe_id], dates, { extra: structuredClone(message.extra) });
+}
+
 function normalizeLoadedMessage(ctx, message, local) {
     const active = message.swipe_id ?? 0;
     const swipe = message.swipe_info?.[active];
     const migrate = hasLegacyMedia(message.extra) && !hasLegacyMedia(local?.extra);
     const migrateSwipe = hasLegacyMedia(swipe?.extra) && !hasLegacyMedia(local?.swipe_info?.[active]?.extra);
-    if (!migrate && !migrateSwipe) return message;
+    const rendered = !message.is_user && !message.extra?.isSmallSys &&
+        !completeSwipes(message) && completeSwipes(local);
+    if (!migrate && !migrateSwipe && !rendered) return message;
     const copy = structuredClone(message);
     if (migrate) ctx.ensureMessageMediaIsArray(copy);
     if (migrateSwipe) ctx.ensureMessageMediaIsArray(copy.swipe_info[active]);
+    if (rendered) backfillSwipes(ctx, copy);
     return copy;
+}
+
+function savedHeader(first, groupId) {
+    if (!first || Object.hasOwn(first, 'mes')) return null;
+    if (!Object.hasOwn(first, 'chat_metadata')) {
+        const named = Object.hasOwn(first, 'user_name') || Object.hasOwn(first, 'character_name');
+        return groupId == null && named ? first : null;
+    }
+    if (first.chat_metadata !== null && !isPlainObject(first.chat_metadata)) {
+        throw new Error('Invalid chat metadata');
+    }
+    return first;
 }
 
 async function readSavedChat(ctx, binding, signal) {
     const chat = await api.savedChat(ctx, binding, signal);
-    if (!Array.isArray(chat) || chat.some(row => !row || typeof row !== 'object' || Array.isArray(row))) {
+    if (!Array.isArray(chat) || !chat.every(isPlainObject)) {
         throw new Error('Invalid chat response');
     }
     // The chat file can start with a header that ST removes from ctx.chat.
-    const first = chat[0];
-    const header = first && Object.hasOwn(first, 'chat_metadata') && !Object.hasOwn(first, 'mes') ? first : null;
-    if (header && (!header.chat_metadata || typeof header.chat_metadata !== 'object' || Array.isArray(header.chat_metadata))) {
-        throw new Error('Invalid chat metadata');
-    }
+    const header = savedHeader(chat[0], ctx.groupId);
     const rows = header ? chat.slice(1) : chat;
     return { header, messages: rows.map((row, i) => normalizeLoadedMessage(ctx, row, ctx.chat[i])) };
 }
 
 function sameHeader(ctx, { header }) {
-    const saved = header?.chat_metadata;
-    if (saved == null) return true;
+    if (!header) return true;
+    const saved = header.chat_metadata ?? {};
     const metadata = ctx.chatMetadata ?? {};
     // Only a missing identifier is generated on load. Compare every other field.
     if (!saved.integrity && typeof metadata.integrity === 'string' && metadata.integrity.length) {

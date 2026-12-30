@@ -37,6 +37,12 @@ const object = value => value && typeof value === 'object' && !Array.isArray(val
 const hasMedia = (extra, url) => extra.media?.some(item => item?.url === url);
 const uid = extra => extra?.storyDirector?.messageUid;
 
+function validHeader(row, groupId) {
+    if (Object.hasOwn(row, 'mes')) return false;
+    if (Object.hasOwn(row, 'chat_metadata')) return row.chat_metadata === null || object(row.chat_metadata);
+    return groupId == null && (Object.hasOwn(row, 'user_name') || Object.hasOwn(row, 'character_name'));
+}
+
 function locate(messages, { binding, op }) {
     const { messageUid, characterAvatar, swipeId, groupId } = binding;
     const matches = messages.filter(m => uid(m.extra) === messageUid);
@@ -46,8 +52,16 @@ function locate(messages, { binding, op }) {
     const active = message.swipe_id ?? 0;
     match(Number.isSafeInteger(active) && active >= 0);
     if (message.swipes != null) match(Array.isArray(message.swipes) && active < message.swipes.length);
-    if (message.swipe_info != null) match(Array.isArray(message.swipe_info) && object(message.swipe_info[active]));
-    const swipe = message.swipe_info?.[active];
+    // A rendered legacy snapshot can exist only in the browser. Never allocate
+    // an indexed slot here, as that could serialize missing siblings as null.
+    const snapshot = message.swipe_info?.[active];
+    if (message.swipe_info != null) {
+        match(Array.isArray(message.swipe_info));
+        if (!object(snapshot)) {
+            match(!message.is_user && !message.extra?.isSmallSys && (active === 0 || Array.isArray(message.swipes)));
+        }
+    }
+    const swipe = object(snapshot) ? snapshot : undefined;
     const proven = uid(swipe?.extra) === messageUid && message.swipes?.[active] === message.mes;
     match(active === swipeId || (op === 'attach' && active < swipeId && proven));
     const source = message.extra?.storyDirector?.sourceSwipeId;
@@ -257,9 +271,7 @@ function transform(bytes, request, store) {
         const raw = i === 0 ? lines[i].replace(/^\uFEFF/, '') : lines[i];
         if (i && !raw.trim()) continue;
         const row = JSON.parse(raw);
-        const validHeader = object(row.chat_metadata) || row.user_name !== undefined ||
-            row.character_name !== undefined || row.name !== undefined;
-        if (!object(row) || (!i && (!validHeader || Object.hasOwn(row, 'mes')))) {
+        if (!object(row) || (!i && !validHeader(row, request.binding.groupId))) {
             throw new RequestError(409, 'chat_unreadable');
         }
         if (i) {

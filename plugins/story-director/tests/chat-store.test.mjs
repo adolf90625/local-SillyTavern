@@ -211,6 +211,73 @@ test('Ungrouped messages without swipe arrays and numeric dates bind safely', t 
     assert.equal(read().extra.storyDirector.sourceDate, '12');
 });
 
+for (const format of ['no-swipes', 'no-swipe-info', 'short-swipe-info']) {
+    test('Legacy ' + format + ' keeps its disk shape across two deliveries and dismissal', t => {
+        const { store, write, read, raw, patch, unchanged } = setup(t);
+        const message = structuredClone(original);
+        if (format === 'short-swipe-info') message.swipe_info.pop();
+        else delete message.swipe_info;
+        if (format === 'no-swipes') {
+            delete message.swipes;
+            delete message.swipe_id;
+        }
+        write(message);
+        const target = { ...binding, swipeId: message.swipe_id ?? 0 };
+        const next = { comicId: 'sdc-next', stripUrl: '/user/images/story-director/sdc-next/strip.png' };
+        store.saveJob({ ...job, binding: target });
+        store.saveJob({ ...job, binding: target, jobId: 'sdj-next', startedAt: 3, result: next });
+        for (const [request, status, urls] of [
+            [bind, 'bound', []], [attach, 'attached', [url]],
+            [{ ...attach, jobId: 'sdj-next' }, 'attached', [url, next.stripUrl]],
+            [dismiss, 'dismissed', [next.stripUrl]],
+        ]) {
+            assert.equal(patch({ ...request, binding: target }), status);
+            const saved = read();
+            assert.deepEqual({ ...saved, extra: message.extra }, message);
+            assert.equal(saved.extra.storyDirector.sourceSwipeId, target.swipeId);
+            assert.deepEqual(saved.extra.media.map(item => item.url), [audio.url, ...urls]);
+            assert.equal(raw(), header + JSON.stringify(saved) + suffix);
+        }
+        assert.deepEqual(read().extra.storyDirector.dismissedUrls, [url]);
+        unchanged({ ...attach, binding: target }, 'dismissed');
+    });
+}
+
+for (const group of [false, true]) {
+    test('Header validation preserves supported legacy headers, group=' + group, t => {
+        const { write, raw, patch } = setup(t, group);
+        const valid = [{ chat_metadata: null }];
+        if (!group) valid.push({ user_name: 'User' }, { character_name: 'Guide' });
+        for (const row of valid) {
+            const head = JSON.stringify(row) + '\r\n';
+            write(original, head);
+            assert.equal(patch(bind), 'bound');
+            assert.ok(raw().startsWith(head));
+        }
+    });
+
+    test('Malformed headers fail closed before replacement, group=' + group, t => {
+        const { write, raw, patch } = setup(t, group);
+        const invalid = [null, [], { name: 'Guide' }, { mes: '', chat_metadata: {} },
+            ...['text', 0, false, []].map(chat_metadata => ({ user_name: 'User', chat_metadata }))];
+        if (group) invalid.push({ user_name: 'User', character_name: 'Guide' });
+        for (const row of invalid) {
+            write(original, JSON.stringify(row) + '\n');
+            const before = raw();
+            assert.throws(() => patch(bind), { status: 409, message: 'chat_unreadable' });
+            assert.equal(raw(), before);
+        }
+    });
+}
+
+test('Incomplete snapshot repairs are limited to renderable assistant candidates', t => {
+    const { write, unchanged } = setup(t);
+    for (const fields of [{ is_user: true }, { extra: { isSmallSys: true } }, { swipes: undefined }]) {
+        write({ ...original, ...fields, swipe_info: [] });
+        unchanged(bind, 409);
+    }
+});
+
 test('Reject traversal, reserved names, malformed bindings, operations and arbitrary media', () => {
     for (const value of ['..', '../other', 'a\\b', 'a\0b', 'CON', 'lpt1.log', 'bad:', 'a?', 'a.', 'a ', 'a'.repeat(256)]) {
         for (const key of ['chatId', 'characterAvatar']) {

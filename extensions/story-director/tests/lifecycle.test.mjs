@@ -47,7 +47,8 @@ function fixture({ group = false, single = false, legacyServer = false } = {}) {
         health: async () => ({ readyForArt: true }),
         savedChat: async () => {
             const snapshot = copy(f.disk);
-            if (f.header) snapshot.unshift({ chat_metadata: copy(f.header) });
+            if (f.rawHeader) snapshot.unshift(copy(f.rawHeader));
+            else if (f.header) snapshot.unshift({ chat_metadata: copy(f.header) });
             if (f.holdRead && f.saves === 2) {
                 return new Promise(resolve => { f.releaseRead = () => resolve(snapshot); });
             }
@@ -90,13 +91,15 @@ function fixture({ group = false, single = false, legacyServer = false } = {}) {
             if (f.paused) return;
             const request = copy(body);
             if (groupId != null) request.binding.groupId = String(groupId);
-            const bytes = Buffer.from([{ chat_metadata: f.header ?? {} }, ...f.disk].map(row => JSON.stringify(row)).join('\n'));
+            const head = f.rawHeader ?? { chat_metadata: f.header ?? {} };
+            const bytes = Buffer.from([head, ...f.disk].map(row => JSON.stringify(row)).join('\n'));
             const { output, result } = patchJsonl(bytes, request, { ...store, dismissals: () => copy(f.dismissals) });
             if (output !== bytes) {
                 f.writes.push(body.binding.chatId);
                 if (++f.saves === f.skipSave || f.skipAll) return;
                 const [header, ...snapshot] = output.toString().split('\n').map(line => JSON.parse(line));
-                if (f.header) f.header = header.chat_metadata;
+                if (f.rawHeader) f.rawHeader = header;
+                else if (f.header) f.header = header.chat_metadata;
                 if (f.staleSwipe) snapshot[0].swipe_info = copy(f.disk[0].swipe_info);
                 f.disk = snapshot;
             }
@@ -2310,4 +2313,222 @@ for (const operation of ['attach', 'dismiss']) {
             assert.equal(f.stale, false);
         });
     }
+}
+
+const swipeDates = { send_date: 12, gen_started: 10, gen_finished: 11 };
+
+// Model the visible row after media migration and the host's first render.
+// Leave the original JSON untouched for the real patch and verification paths.
+function renderLegacyTarget(f) {
+    f.ctx.chatMetadata = { integrity: 'generated-on-load', ...copy(f.rawHeader.chat_metadata ?? {}) };
+    const m = f.message;
+    f.ctx.ensureMessageMediaIsArray(m);
+    m.swipes ??= [m.mes];
+    m.swipe_id ??= 0;
+    m.swipe_info = m.swipes.map(() => ({ ...swipeDates, extra: {} }));
+    f.app.syncMesToSwipe(0);
+}
+
+for (const group of [false, true]) for (const format of ['no-swipes', 'no-swipe-info']) {
+    test('Round 7 rendered ' + format + ' survives reload and removal, group=' + group, async () => {
+        const f = fixture({ group });
+        const head = group ? { chat_metadata: null } : { user_name: 'User', character_name: 'Guide' };
+        f.rawHeader = copy(head);
+        const target = f.disk[0];
+        if (format === 'no-swipes') removeSwipes(target);
+        else delete target.swipe_info;
+        Object.assign(target, swipeDates);
+        target.extra.image = '/legacy.png';
+        const original = copy(target);
+        f.fresh();
+        renderLegacyTarget(f);
+        const check = count => {
+            const saved = f.disk[0];
+            assert.deepEqual(f.rawHeader, head);
+            assert.deepEqual({ ...saved, extra: original.extra }, original);
+            assert.deepEqual(media(saved.extra), ['/legacy.png', ...Array.from({ length: count }, (_, i) =>
+                '/user/images/story-director/sdc-' + (i + 1) + '/strip.png')]);
+            assert.deepEqual(copy(active(f.message)), saved.extra);
+            if (format === 'no-swipe-info') assert.deepEqual(f.message.swipe_info[0], { ...swipeDates, extra: {} });
+            assert.deepEqual(f.warnings, []);
+            assert.equal(f.stale, false);
+        };
+        await f.generate();
+        check(1);
+        await f.generate();
+        check(2);
+        f.fresh();
+        renderLegacyTarget(f);
+        await f.emit('APP_READY');
+        await f.generate();
+        check(3);
+        assert.deepEqual(f.acks, ['sdj-1', 'sdj-2', 'sdj-3']);
+        f.message.extra.media.splice(3, 1);
+        await f.emit('MESSAGE_UPDATED', 0);
+        assert.equal(f.dismissalAcks.length, 1);
+        check(2);
+    });
+}
+
+for (const snapshot of [null, 'invalid', undefined]) {
+    test('Round 7 missing ID and undated active snapshot, entry=' + snapshot, async () => {
+        const f = fixture();
+        const saved = f.disk[0];
+        delete saved.swipe_id;
+        saved.swipes = [saved.mes, 'Other'];
+        const sibling = { extra: { keep: true } };
+        saved.swipe_info = snapshot === undefined ? [] : [snapshot, sibling];
+        f.ctx.chat = copy(f.disk);
+        f.message.swipe_id = 0;
+        f.message.swipe_info = [{ extra: copy(saved.extra) }, snapshot === undefined ? { extra: {} } : copy(sibling)];
+        const before = copy(saved.swipe_info);
+        await f.generate();
+        await f.generate();
+        assert.deepEqual(f.acks, ['sdj-1', 'sdj-2']);
+        assert.deepEqual(f.disk[0].swipe_info, before);
+        assert.equal(Object.hasOwn(f.disk[0], 'swipe_id'), false);
+        assert.deepEqual(f.warnings, []);
+    });
+}
+
+for (const mode of ['pristine', 'tainted', 'multiple']) {
+    test('Round 7 greeting macros follow the host sync rule for ' + mode + ' chats', async () => {
+        const f = fixture();
+        f.header = { tainted: mode === 'tainted' };
+        f.ctx.chatMetadata = copy(f.header);
+        const saved = f.disk[0];
+        Object.assign(saved, swipeDates);
+        saved.swipes = [false, 'Hello {{user}}', 'Last'];
+        saved.swipe_info = [null, { extra: { old: true }, send_date: 1, keep: true }];
+        if (mode === 'multiple') f.disk.push({ mes: 'Next', extra: {} });
+        f.ctx.chat = copy(f.disk);
+        const m = f.message;
+        m.swipes = ['', mode === 'pristine' ? 'Hello {{user}}' : m.mes, 'Last'];
+        m.swipe_info = [{ ...swipeDates, extra: {} }, { ...swipeDates, keep: true, extra: copy(m.extra) },
+            { ...swipeDates, extra: {} }];
+        const before = copy(f.disk);
+        await f.generate();
+        assert.deepEqual(f.acks, ['sdj-1']);
+        assert.deepEqual(f.disk[0].swipes, before[0].swipes);
+        assert.deepEqual(f.disk[0].swipe_info[0], null);
+        assert.equal(f.disk[0].swipe_info.length, 2);
+        assert.equal(f.disk[0].swipe_info[1].keep, true);
+        assert.deepEqual(f.warnings, []);
+    });
+}
+
+test('Round 7 only rendered assistant rows receive missing fields and active snapshots', async () => {
+    const f = fixture();
+    const rows = [
+        { mes: 'Visible', extra: { image: '/old.png' } },
+        { mes: 'Earlier', extra: {} },
+        { mes: 'Hidden', swipes: ['Hidden'], swipe_id: 0, extra: {} },
+        { mes: 'User', is_user: true, extra: {} },
+        { mes: 'Notice', extra: { isSmallSys: true } },
+        { mes: 'Updated', swipe_id: '0', swipes: ['Previous'], swipe_info: [{ extra: {} }], extra: {} },
+        { mes: 'Last', swipe_id: 1, swipes: ['First', 'Last'], swipe_info: [{ extra: { keep: true } }, 1], extra: {} },
+    ];
+    f.disk.push(...copy(rows));
+    const visible = { media: [{ type: 'image', url: '/old.png' }] };
+    f.ctx.chat.push({ ...rows[0], extra: visible, swipes: ['Visible'], swipe_id: 0, swipe_info: [{ extra: copy(visible) }] },
+        ...copy(rows.slice(1, 5)), { ...rows[5], swipe_id: 0, swipes: ['Updated'] },
+        { ...rows[6], swipe_info: [{ extra: { keep: true } }, { extra: {} }] });
+    await f.generate();
+    assert.deepEqual(f.acks, ['sdj-1']);
+    assert.deepEqual(f.disk.slice(1), rows);
+    assert.deepEqual(f.warnings, []);
+});
+
+for (const group of [false, true]) {
+    test('Round 7 rejects malformed metadata before binding, group=' + group, async () => {
+        for (const chat_metadata of ['text', 0, false, []]) {
+            const f = fixture({ group });
+            f.rawHeader = { user_name: 'User', chat_metadata };
+            f.ctx.chatMetadata = { integrity: 'generated-on-load' };
+            await f.generate();
+            assert.ok(!f.requests.includes('patchChat'));
+            assert.deepEqual(f.submissions, []);
+            assert.deepEqual(f.writes, []);
+        }
+    });
+    test('Round 7 never discards a first message as a header, group=' + group, async () => {
+        const f = fixture({ group });
+        const first = { mes: '', user_name: 'User', chat_metadata: {} };
+        f.disk.unshift(first);
+        f.ctx.chat.unshift(copy(first));
+        const saved = await f.app.readSavedChat(f.ctx);
+        assert.equal(saved.header, null);
+        assert.deepEqual(saved.messages[0], first);
+    });
+}
+
+test('Round 7 group rows without metadata are never skipped', async () => {
+    const f = fixture({ group: true });
+    removeSwipes(f.message);
+    removeSwipes(f.disk[0]);
+    f.rawHeader = { user_name: 'User', character_name: 'Guide' };
+    const saved = await f.app.readSavedChat(f.ctx);
+    assert.equal(saved.header, null);
+    assert.deepEqual(saved.messages[0], f.rawHeader);
+    await f.generate();
+    assert.deepEqual(f.writes, []);
+    assert.deepEqual(f.submissions, []);
+});
+
+for (const head of [{ user_name: 'User' }, { character_name: 'Guide' }, { chat_metadata: null }]) {
+    test('Round 7 empty metadata permits only the generated ID for ' + JSON.stringify(head), async () => {
+        const f = fixture();
+        f.rawHeader = copy(head);
+        f.ctx.chatMetadata = { integrity: 'generated-on-load' };
+        await f.generate();
+        assert.deepEqual(f.acks, ['sdj-1']);
+        assert.deepEqual(f.rawHeader, head);
+        f.ctx.chatMetadata.variables = { flag: true };
+        const before = copy(f.disk);
+        await f.generate();
+        assert.deepEqual(f.disk, before);
+        assert.equal(f.submissions.length, 1);
+        assert.match(f.warnings.at(-1), /刷新/);
+    });
+}
+
+for (const change of ['changed-variable', 'changed-ID', 'changed-image', 'changed-text', 'switched swipe',
+    'added swipe', 'inactive text', 'active text', 'active snapshot', 'user swipe', 'small system swipe', 'backfilled date']) {
+    test('Round 7 strict comparison catches ' + change + ' alongside a rendered legacy row', async () => {
+        const f = fixture();
+        f.rawHeader = { chat_metadata: { integrity: 'original', variables: { flag: true } } };
+        const legacy = f.disk[0];
+        Object.assign(legacy, swipeDates);
+        legacy.extra.image = '/old.png';
+        delete legacy.swipe_info;
+        const other = { mes: 'Next', extra: {}, swipes: ['First', 'Next'], swipe_id: 1,
+            swipe_info: [{ extra: {} }, { extra: {} }] };
+        const excluded = { mes: 'Notice', is_user: change === 'user swipe', extra: { isSmallSys: change === 'small system swipe' } };
+        f.disk.push(other, excluded);
+        f.ctx.chat = copy(f.disk);
+        renderLegacyTarget(f);
+        if (change === 'changed-variable') f.rawHeader.chat_metadata.variables.flag = false;
+        if (change === 'changed-ID') f.rawHeader.chat_metadata.integrity = 'different';
+        if (change === 'changed-image') legacy.extra.image = '/changed.png';
+        if (change === 'changed-text') legacy.mes = 'Updated';
+        if (change === 'switched swipe') other.swipe_id = 0;
+        if (change === 'added swipe') {
+            other.swipes.push('More');
+            other.swipe_info.push({ extra: {} });
+        }
+        if (change === 'inactive text') legacy.swipes[0] = 'Changed';
+        if (change === 'active text') other.swipes[1] = 'Changed';
+        if (change === 'active snapshot') active(other).image = '/changed.png';
+        if (change === 'user swipe' || change === 'small system swipe') {
+            Object.assign(f.ctx.chat[2], { swipes: [excluded.mes], swipe_id: 0, swipe_info: [{ extra: copy(excluded.extra) }] });
+        }
+        if (change === 'backfilled date') f.message.swipe_info[0].send_date++;
+        const before = copy(f.disk);
+        await f.generate();
+        assert.deepEqual(f.disk, before);
+        assert.deepEqual(f.writes, []);
+        assert.deepEqual(f.submissions, []);
+        assert.deepEqual(f.acks, []);
+        assert.match(f.warnings.at(-1), /刷新/);
+    });
 }
