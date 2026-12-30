@@ -333,6 +333,12 @@ async function extension(t, caps = fallbackCapabilities, extensionSettings = {})
 const rpbizkit = 'rpbizkit-gemma4-v2-q8';
 const gemma = 'gemma4-26b-a4b';
 
+function seedStrip(message) {
+    const stripUrl = '/user/images/story-director/sdc-old/strip.png';
+    message.extra.media = [{ type: 'image', source: 'generated', url: stripUrl }];
+    Object.assign(message.extra.storyDirector, { comicId: 'sdc-old', stripUrl });
+}
+
 test('planner selector defaults to Qwen3, saves RPBizkit or Gemma and posts them for both layouts', async t => {
     const { doc, ctx, events } = await extension(t);
     const selector = doc.querySelector('#story-director-settings select.sdr-planner');
@@ -348,7 +354,7 @@ test('planner selector defaults to Qwen3, saves RPBizkit or Gemma and posts them
 
     Object.assign(ctx, { saveChat: async () => {}, getRequestHeaders: () => ({}) });
     ctx.chat[0].mes = '她打开信封。';
-    ctx.chat[0].extra.storyDirector.comicId = 'sdc-old';
+    seedStrip(ctx.chat[0]);
     doc.querySelector('#chat').insertAdjacentHTML('beforeend',
         '<div class="mes" mesid="0"><div class="mes_media_wrapper"></div></div>');
     events.emit('MESSAGE_UPDATED');
@@ -458,7 +464,7 @@ test('real entry point converts an old strip row to single, rerolls after toolba
     Object.assign(ctx, { saveChat: async () => {}, ensureMessageMediaIsArray() {}, appendMediaToMessage: t.mock.fn() });
     ctx.chat[0].mes = '她含泪回头。';
     const record = ctx.chat[0].extra.storyDirector;
-    record.comicId = 'sdc-old';
+    seedStrip(ctx.chat[0]);
     doc.querySelector('#chat').insertAdjacentHTML('beforeend',
         '<div class="mes" mesid="0"><div class="extraMesButtons"></div><button class="sd_message_gen"></button><div class="mes_media_wrapper"></div></div>');
     events.emit('MESSAGE_UPDATED');
@@ -716,7 +722,7 @@ test('a missing saved UID blocks submission and broken successful POST responses
     t.mock.timers.enable({ apis: ['setTimeout'] });
     Object.assign(ctx, { saveChat: async () => {}, getRequestHeaders: () => ({}) });
     ctx.chat[0].mes = '新的场景';
-    ctx.chat[0].extra.storyDirector.comicId = 'sdc-old';
+    seedStrip(ctx.chat[0]);
     doc.querySelector('#chat').insertAdjacentHTML('beforeend', '<div class="mes" mesid="0"><div class="mes_media_wrapper"></div></div>');
     events.emit('MESSAGE_UPDATED');
     const click = () => doc.querySelectorAll('.sdr-tools button')[1].click();

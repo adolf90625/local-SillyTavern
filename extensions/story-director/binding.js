@@ -92,6 +92,16 @@ export function sameTarget(a, b) {
         && a.characterAvatar === b.characterAvatar);
 }
 
+// Deletion must never allocate a UID or rebind an inherited swipe.
+export function mediaBinding(ctx, message) {
+    return {
+        chatId: chatIdOf(ctx),
+        characterAvatar: character(ctx, message)?.avatar ?? message.original_avatar ?? '',
+        messageUid: branchRecord(message)?.messageUid,
+        swipeId: message.swipe_id ?? 0,
+    };
+}
+
 // Indexes move when a message above the target is deleted. Never fall back to an index.
 export function locate(ctx, binding) {
     if (typeof binding?.messageUid !== 'string' || !binding.messageUid || !binding.chatId || chatIdOf(ctx) !== binding.chatId) return null;
@@ -150,9 +160,9 @@ export function assetUrl(url, video = false) {
 
 // A job ID alone can survive an incomplete save. Remember which URLs actually
 // reached the gallery, including older results superseded by a reroll.
-function rememberAttachment(info, url) {
-    if (!Array.isArray(info.attachedUrls)) info.attachedUrls = [];
-    if (!info.attachedUrls.includes(url)) info.attachedUrls.push(url);
+function remember(info, key, value) {
+    if (!Array.isArray(info[key])) info[key] = [];
+    if (!info[key].includes(value)) info[key].push(value);
 }
 
 export function attachmentState(extra, job) {
@@ -161,29 +171,105 @@ export function attachmentState(extra, job) {
     const url = job.kind === 'video' ? job.result.videoUrl : job.result.stripUrl;
     if (Array.isArray(extra.media) && extra.media.some(item => item?.url === url)) return 'attached';
     // Older chats only recorded the latest comic and video URLs.
-    if (info.stripUrl === url || info.videoUrl === url ||
+    if (info.stripUrl === url || info.videoUrl === url || info.dismissedUrls?.includes(url) ||
         (Array.isArray(info.attachedUrls) && info.attachedUrls.includes(url))) return 'deleted';
 }
 
+export function isGeneratedUrl(url) {
+    return isAssetUrl(url, false) || isAssetUrl(url, true);
+}
+
+function comicsOf(info) {
+    const comics = Array.isArray(info.comics) ? info.comics : [];
+    // Preserve the active comic when adding the first result to an older gallery.
+    if (info.comicId && isAssetUrl(info.stripUrl, false) && !comics.some(c => c.stripUrl === info.stripUrl)) {
+        comics.push({ comicId: info.comicId, stripUrl: info.stripUrl,
+            layout: info.layout ?? (info.stripUrl.endsWith('/panel-1.png') ? 'single' : '3panel'),
+            startedAt: info.comicStartedAt ?? 0 });
+    }
+    return comics;
+}
+
+function selectComic(info, media) {
+    const present = new Set(media?.map(item => item?.url));
+    info.comics = comicsOf(info).filter(c => present.has(c.stripUrl));
+    let latest;
+    for (const comic of info.comics) {
+        if (!latest || comic.startedAt >= latest.startedAt) latest = comic;
+    }
+    // Before per-comic metadata, only a unique recorded main image is unambiguous.
+    if (!latest) {
+        const candidates = (media ?? []).filter(item =>
+            (item?.source === MEDIA_SOURCE.GENERATED || info.attachedUrls?.includes(item?.url)) &&
+            /^\/user\/images\/story-director\/sdc-[\w-]+\/(?:strip|panel-1)\.png$/.test(item.url));
+        if (candidates.length === 1) {
+            const stripUrl = candidates[0].url;
+            latest = { comicId: stripUrl.split('/').at(-2), stripUrl,
+                layout: stripUrl.endsWith('/panel-1.png') ? 'single' : '3panel', startedAt: 0 };
+            info.comics.push(latest);
+        }
+    }
+    if (latest) {
+        Object.assign(info, { comicId: latest.comicId, stripUrl: latest.stripUrl,
+            layout: latest.layout, comicStartedAt: latest.startedAt });
+    } else {
+        for (const key of ['comicId', 'stripUrl', 'layout', 'comicStartedAt']) delete info[key];
+    }
+    if (info.videoUrl && !present.has(info.videoUrl)) {
+        for (const key of ['videoId', 'videoUrl', 'videoStartedAt']) delete info[key];
+    }
+}
+
 // ST branches from swipe_info, but its gallery delete edits the live extra only.
-export function syncDeletedMedia(message, deletedUrl) {
-    const snapshot = message?.swipe_info?.[message.swipe_id ?? 0]?.extra;
-    if (!Array.isArray(snapshot?.media) || !snapshot.media.length) return false;
+// A queued removal can also outlive the entire in-memory gallery.
+export function syncDeletedMedia(message, deletedUrl, { pending = [], onRemoved } = {}) {
     const info = branchRecord(message);
-    if (!info || snapshot.storyDirector?.messageUid !== info.messageUid) return false;
+    if (!info) return false;
+    const swipe = message.swipe_info?.[message.swipe_id ?? 0];
+    const snapshot = swipe?.extra;
+    if (snapshot?.storyDirector && snapshot.storyDirector.messageUid !== info.messageUid) return false;
     const extra = message.extra;
     if (extra.media != null && !Array.isArray(extra.media)) return false;
-    const current = new Set(extra.media?.map(item => item?.url));
-    const removed = snapshot.media.filter(item => !current.has(item?.url) &&
-        (isAssetUrl(item?.url, false) || isAssetUrl(item?.url, true)));
-    if (!removed.length || (deletedUrl && !removed.some(item => item.url === deletedUrl))) return false;
-    for (const { url } of removed) {
-        rememberAttachment(info, url);
-        rememberAttachment(snapshot.storyDirector, url);
+    const removed = new Set();
+    for (const { url, jobIds } of pending) {
+        if (!isGeneratedUrl(url)) continue;
+        const index = extra.media?.findIndex(item => item?.url === url);
+        if (index >= 0) {
+            extra.media = extra.media.filter(item => item?.url !== url);
+            if (extra.media_index >= index) extra.media_index = Math.max(0, extra.media_index - 1);
+            if (!extra.media.length) delete extra.inline_image;
+        }
+        for (const id of jobIds) remember(info, 'jobIds', id);
+        removed.add(url);
     }
+    const current = new Set(extra.media?.map(item => item?.url));
+    const missing = url => isGeneratedUrl(url) && !current.has(url);
+    for (const url of Array.isArray(info.attachedUrls) ? info.attachedUrls : []) {
+        if (missing(url) && !info.dismissedUrls?.includes(url)) removed.add(url);
+    }
+    for (const url of [info.stripUrl, info.videoUrl]) if (missing(url)) removed.add(url);
+    for (const comic of Array.isArray(info.comics) ? info.comics : []) {
+        if (missing(comic.stripUrl)) removed.add(comic.stripUrl);
+    }
+    if (snapshot?.storyDirector && Array.isArray(snapshot.media)) {
+        for (const item of snapshot.media) if (missing(item?.url)) removed.add(item.url);
+    }
+    // An old video can carry a comic ID alone. Without a source image it
+    // cannot be used for a new video or reroll, and proves no deletion.
+    const orphan = info.comicId && !info.stripUrl;
+    if ((!removed.size && !orphan) || (deletedUrl && !removed.has(deletedUrl))) return false;
+    for (const url of removed) {
+        remember(info, 'attachedUrls', url);
+        remember(info, 'dismissedUrls', url);
+    }
+    if (removed.size) onRemoved?.(removed);
+    selectComic(info, extra.media);
+    if (!swipe) return true;
+    swipe.extra ??= {};
+    swipe.extra.storyDirector = structuredClone(info);
     for (const key of ['media', 'media_index', 'inline_image']) {
-        if (Object.hasOwn(extra, key)) snapshot[key] = structuredClone(extra[key]);
-        else delete snapshot[key];
+        if (Object.hasOwn(extra, key)) swipe.extra[key] = structuredClone(extra[key]);
+        else delete swipe.extra[key];
     }
     return true;
 }
@@ -199,9 +285,9 @@ export function attachResult(ctx, job) {
     const extra = message.extra;
     const info = extra.storyDirector;
     const state = attachmentState(extra, job);
-    if (state) return { ...target, added: false, deleted: state === 'deleted' };
+    if (state === 'deleted') return { ...target, added: false, deleted: true };
 
-    ctx.ensureMessageMediaIsArray(message);
+    if (!state) ctx.ensureMessageMediaIsArray(message);
     extra.media ??= [];
     if (!extra.media.length) {
         extra.media_display ??= MEDIA_DISPLAY.GALLERY;
@@ -216,18 +302,25 @@ export function attachResult(ctx, job) {
     }
     // Late recovery of an older job must not switch the active comic back.
     const time = job.startedAt ?? job.updatedAt ?? 0;
-    if (time >= (info.lastStartedAt ?? 0)) {
+    if (!state && time >= (info.lastStartedAt ?? 0)) {
         extra.media_index = extra.media.findIndex(item => item.url === url);
         info.lastStartedAt = time;
     }
-    if (!video && time >= (info.comicStartedAt ?? 0)) {
-        const layout = result.comic?.layout ?? result.layout ?? '3panel';
-        Object.assign(info, { comicId: result.comicId, stripUrl: url, layout, comicStartedAt: time });
-    } else if (video && time >= (info.videoStartedAt ?? 0)) {
+    if (!video) {
+        const layout = result.comic?.layout ?? result.layout ?? (url.endsWith('/panel-1.png') ? 'single' : '3panel');
+        info.comics = comicsOf(info);
+        const existing = info.comics.find(c => c.stripUrl === url);
+        const comic = { comicId: result.comicId, stripUrl: url, layout, startedAt: time };
+        if (!existing) info.comics.push(comic);
+        else if (time >= existing.startedAt) Object.assign(existing, comic);
+        if (time >= (info.comicStartedAt ?? 0)) {
+            Object.assign(info, { comicId: result.comicId, stripUrl: url, layout, comicStartedAt: time });
+        }
+    } else if (time >= (info.videoStartedAt ?? 0)) {
         Object.assign(info, { videoId: result.videoId, videoUrl: url, videoStartedAt: time });
-        info.comicId ??= result.comicId;
     }
-    if (!info.jobIds?.includes(jobId)) (info.jobIds ??= []).push(jobId);
-    rememberAttachment(info, url);
+    remember(info, 'jobIds', jobId);
+    remember(info, 'attachedUrls', url);
+    if (info.dismissedUrls?.includes(url)) info.dismissedUrls = info.dismissedUrls.filter(item => item !== url);
     return { ...target, added };
 }
