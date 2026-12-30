@@ -1,0 +1,20 @@
+{
+  "name": "local-sillytavern",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "license": "LicenseRef-MITNC-1.1",
+  "engines": {
+    "node": ">=24.2.0"
+  },
+  "scripts": {
+    "test": "node scripts/verify-repo.mjs"
+  },
+  "devDependencies": {
+    "@adobe/css-tools": "4.4.4",
+    "css-select": "5.2.2",
+    "express": "4.22.1",
+    "htmlparser2": "10.1.0",
+    "ws": "8.23.0"
+  }
+}

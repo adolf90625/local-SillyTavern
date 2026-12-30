@@ -1,0 +1,12 @@
+* text=auto eol=lf
+*.js text eol=lf
+*.mjs text eol=lf
+*.css text eol=lf
+*.html text eol=lf
+*.ps1 text eol=lf
+*.env text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+LICENSE -text
+*.cmd text eol=crlf
+*.bat text eol=crlf

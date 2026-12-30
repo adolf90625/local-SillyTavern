@@ -1,0 +1,24 @@
+<div id="story-director-settings" class="extension_container">
+    <div class="inline-drawer">
+        <div class="inline-drawer-toggle inline-drawer-header">
+            <b>🎨 漫画工坊</b>
+            <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
+        </div>
+        <div class="inline-drawer-content">
+            <div class="sdr sdr-settings">
+                <div class="sdr-controls"></div>
+                <p class="sdr-note">选好出图形式后，点击回复旁的画笔。单图可直接生成竖屏视频，条漫可任选一格生成横屏视频。</p>
+                <details>
+                    <summary>本地提词模型（仅用 CPU）</summary>
+                    <select class="sdr-planner" aria-label="本地提词模型">
+                        <option value="rpbizkit-gemma4-v2-q8" data-i18n="story-director.planner.rpbizkit">RPBizkit-Gemma4-v2 Q8 旗舰精提（纯CPU·0显存）</option>
+                        <option value="gemma4-26b-a4b" data-i18n="story-director.planner.gemma4">Gemma4-26B-A4B 精提（纯CPU·0显存）</option>
+                        <option value="qwen3-4b" data-i18n="story-director.planner.qwen3" selected>Qwen3-4B (默认·极速)</option>
+                        <option value="qwen3.5-4b">Qwen3.5-4B</option>
+                        <option value="rules" data-i18n="story-director.planner.rules">仅规则(最快)</option>
+                    </select>
+                </details>
+            </div>
+        </div>
+    </div>
+</div>

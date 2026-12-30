@@ -1,0 +1,9 @@
+{
+ "display_name": "Gemma 4 · 回复保护（18098）",
+ "loading_order": 42,
+ "js": "index.js",
+ "author": "Local",
+ "version": "0.3.7",
+ "requires": [],
+ "optional": []
+}

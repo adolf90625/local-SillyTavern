@@ -1,0 +1,15 @@
+{
+    "display_name": "漫画工坊 · Story Director",
+    "loading_order": 20,
+    "requires": [],
+    "optional": [],
+    "js": "index.js",
+    "css": "style.css",
+    "author": "local",
+    "version": "1.0.0",
+    "auto_update": false,
+    "hooks": {
+        "disable": "onDisable",
+        "enable": "onEnable"
+    }
+}

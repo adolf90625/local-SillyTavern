@@ -1,0 +1,11 @@
+{
+  "loading_order": 150,
+  "css": "style.css",
+  "js": "index.js",
+  "display_name": "剧情手册 · 本地模型",
+  "requires": [],
+  "auto_update": false,
+  "author": "Local",
+  "optional": [],
+  "version": "1.0.0"
+}

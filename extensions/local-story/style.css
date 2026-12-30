@@ -1,0 +1,21 @@
+#localStoryOpen{cursor:pointer;opacity:.8;align-self:center;display:flex;align-items:center;justify-content:center;min-width:30px;min-height:36px;font-size:1.08em}
+#localStoryOpen:hover,#localStoryOpen:focus-visible{color:#edc9a2;opacity:1}
+#localStory{padding:0;background:#17232b;color:#e3ebee;border:1px solid #47616c;border-radius:15px;width:min(480px,94vw);margin:auto;max-height:88dvh;text-align:left;box-shadow:0 20px 90px #0009;font:15px/1.55 "Microsoft YaHei UI",sans-serif}
+#localStory::backdrop{background:#07141b94}
+#localStory header{position:sticky;top:0;display:flex;align-items:center;justify-content:space-between;padding:14px 20px;background:#20333e;border-bottom:1px solid #3e515c}
+#localStory header strong{letter-spacing:.12em;font-size:19px;color:#ffe1b9}
+#localStory section{padding:2px 20px 20px}
+#localStory small,#localStory span,#localStory p{display:block;color:#a9c2cc;font-size:12px}
+#localStory small{margin-top:4px}
+#localStory button{appearance:none;cursor:pointer;min-height:35px;border:1px solid #486371;border-radius:7px;background:#293e49;color:inherit;line-height:1.5;padding:5px 12px;font:inherit;transition:background .12s}
+#localStory button:hover{background:#3c5968}
+#localStory button:disabled{opacity:.46;cursor:default}
+#localStory [data-close]{font-size:22px;padding:0 10px;background:transparent}
+#localStory #lsSave{background:#b6dfd2;color:#092c25;font-weight:600}
+#localStory .ls-label{display:flex;justify-content:space-between;align-items:center;margin:16px 0 7px;gap:6px}
+#localStory .ls-grid{display:grid;grid-template-columns:1fr 1fr;gap:7px}
+#localStory .ls-actions{display:flex;align-items:center;gap:9px;margin:8px 0 12px;flex-wrap:wrap}
+#localStory textarea{display:block;width:100%;margin:0;padding:9px 12px;resize:vertical;background:#101b21;color:#edf4f7;line-height:1.65;font-size:14px;border:1px solid #38505a;border-radius:7px;min-height:60px;box-sizing:border-box}
+#localStory textarea::placeholder{color:#91a9b4}
+#localStory :focus-visible{outline:2px solid #83c6b5}
+#localStory #lsRoll{color:#ffdbac}

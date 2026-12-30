@@ -1,0 +1,351 @@
+{
+  "1": {
+    "class_type": "UNETLoader",
+    "inputs": {
+      "unet_name": "your_anime_checkpoint.safetensors",
+      "weight_dtype": "default"
+    }
+  },
+  "3": {
+    "class_type": "CLIPLoader",
+    "inputs": {
+      "clip_name": "your_anime_encoder.safetensors",
+      "type": "stable_diffusion",
+      "device": "default"
+    }
+  },
+  "4": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "your_anime_vae.safetensors"
+    }
+  },
+  "6": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "clip": [
+        "3",
+        0
+      ],
+      "text": "A traveler in a blue coat waits at a sunny hillside station, watercolor sky."
+    }
+  },
+  "7": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "clip": [
+        "3",
+        0
+      ],
+      "text": "blurry, watermark, lettering, uneven lighting"
+    }
+  },
+  "8": {
+    "class_type": "EmptySD3LatentImage",
+    "inputs": {
+      "width": 832,
+      "height": 640,
+      "batch_size": 1
+    }
+  },
+  "9": {
+    "class_type": "KSampler",
+    "inputs": {
+      "model": [
+        "1",
+        0
+      ],
+      "positive": [
+        "6",
+        0
+      ],
+      "negative": [
+        "7",
+        0
+      ],
+      "latent_image": [
+        "8",
+        0
+      ],
+      "seed": 109,
+      "steps": 8,
+      "cfg": 1,
+      "sampler_name": "er_sde",
+      "scheduler": "beta",
+      "denoise": 1
+    }
+  },
+  "10": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": [
+        "9",
+        0
+      ],
+      "vae": [
+        "4",
+        0
+      ]
+    }
+  },
+  "11": {
+    "class_type": "SaveImage",
+    "inputs": {
+      "images": [
+        "50",
+        0
+      ],
+      "filename_prefix": "story-anime3"
+    }
+  },
+  "13": {
+    "class_type": "ImagePadKJ",
+    "inputs": {
+      "image": [
+        "10",
+        0
+      ],
+      "left": 4,
+      "right": 4,
+      "top": 4,
+      "bottom": 4,
+      "extra_padding": 0,
+      "pad_mode": "color",
+      "color": "20, 20, 20"
+    }
+  },
+  "14": {
+    "class_type": "ImagePadKJ",
+    "inputs": {
+      "image": [
+        "13",
+        0
+      ],
+      "left": 12,
+      "right": 12,
+      "top": 12,
+      "bottom": 12,
+      "extra_padding": 0,
+      "pad_mode": "color",
+      "color": "255, 255, 255"
+    }
+  },
+  "16": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "clip": [
+        "3",
+        0
+      ],
+      "text": "The traveler waves as a train arrives."
+    }
+  },
+  "18": {
+    "class_type": "EmptySD3LatentImage",
+    "inputs": {
+      "width": 832,
+      "height": 640,
+      "batch_size": 1
+    }
+  },
+  "19": {
+    "class_type": "KSampler",
+    "inputs": {
+      "model": [
+        "1",
+        0
+      ],
+      "positive": [
+        "16",
+        0
+      ],
+      "negative": [
+        "7",
+        0
+      ],
+      "latent_image": [
+        "18",
+        0
+      ],
+      "seed": 119,
+      "steps": 8,
+      "cfg": 1,
+      "sampler_name": "er_sde",
+      "scheduler": "beta",
+      "denoise": 1
+    }
+  },
+  "20": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": [
+        "19",
+        0
+      ],
+      "vae": [
+        "4",
+        0
+      ]
+    }
+  },
+  "23": {
+    "class_type": "ImagePadKJ",
+    "inputs": {
+      "image": [
+        "20",
+        0
+      ],
+      "left": 4,
+      "right": 4,
+      "top": 4,
+      "bottom": 4,
+      "extra_padding": 0,
+      "pad_mode": "color",
+      "color": "20, 20, 20"
+    }
+  },
+  "24": {
+    "class_type": "ImagePadKJ",
+    "inputs": {
+      "image": [
+        "23",
+        0
+      ],
+      "left": 12,
+      "right": 12,
+      "top": 12,
+      "bottom": 12,
+      "extra_padding": 0,
+      "pad_mode": "color",
+      "color": "255, 255, 255"
+    }
+  },
+  "26": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "clip": [
+        "3",
+        0
+      ],
+      "text": "The traveler smiles by the window."
+    }
+  },
+  "28": {
+    "class_type": "EmptySD3LatentImage",
+    "inputs": {
+      "width": 832,
+      "height": 640,
+      "batch_size": 1
+    }
+  },
+  "29": {
+    "class_type": "KSampler",
+    "inputs": {
+      "model": [
+        "1",
+        0
+      ],
+      "positive": [
+        "26",
+        0
+      ],
+      "negative": [
+        "7",
+        0
+      ],
+      "latent_image": [
+        "28",
+        0
+      ],
+      "seed": 129,
+      "steps": 8,
+      "cfg": 1,
+      "sampler_name": "er_sde",
+      "scheduler": "beta",
+      "denoise": 1
+    }
+  },
+  "30": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": [
+        "29",
+        0
+      ],
+      "vae": [
+        "4",
+        0
+      ]
+    }
+  },
+  "33": {
+    "class_type": "ImagePadKJ",
+    "inputs": {
+      "image": [
+        "30",
+        0
+      ],
+      "left": 4,
+      "right": 4,
+      "top": 4,
+      "bottom": 4,
+      "extra_padding": 0,
+      "pad_mode": "color",
+      "color": "20, 20, 20"
+    }
+  },
+  "34": {
+    "class_type": "ImagePadKJ",
+    "inputs": {
+      "image": [
+        "33",
+        0
+      ],
+      "left": 12,
+      "right": 12,
+      "top": 12,
+      "bottom": 12,
+      "extra_padding": 0,
+      "pad_mode": "color",
+      "color": "255, 255, 255"
+    }
+  },
+  "48": {
+    "class_type": "ImageBatch",
+    "inputs": {
+      "image1": [
+        "14",
+        0
+      ],
+      "image2": [
+        "24",
+        0
+      ]
+    }
+  },
+  "49": {
+    "class_type": "ImageBatch",
+    "inputs": {
+      "image1": [
+        "48",
+        0
+      ],
+      "image2": [
+        "34",
+        0
+      ]
+    }
+  },
+  "50": {
+    "class_type": "ImageConcatFromBatch",
+    "inputs": {
+      "images": [
+        "49",
+        0
+      ],
+      "num_columns": 1,
+      "match_image_size": false,
+      "max_resolution": 4096
+    }
+  }
+}

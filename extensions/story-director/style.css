@@ -1,0 +1,281 @@
+.sdr {
+    --sdr-accent: #ffcb9d;
+    --sdr-edge: rgb(226 225 255 / 15%);
+    --sdr-surface: #22232e;
+    color: #f5f2f9;
+    font-size: clamp(13px, .9em, 16px);
+    line-height: 1.5;
+    text-shadow: none;
+    overflow-wrap: anywhere;
+    color-scheme: dark;
+}
+.sdr, .sdr * { box-sizing: border-box; min-width: 0; }
+.sdr [hidden] { display: none !important; }
+.sdr button, .sdr select, .sdr textarea {
+    color: inherit;
+    background: rgb(246 244 255 / 6%);
+    font: inherit;
+    border: 1px solid var(--sdr-edge);
+    border-radius: 10px;
+    padding: 6px 10px;
+    max-width: 100%;
+    margin: 0;
+}
+.sdr button, .sdr summary, .sdr-toggle { cursor: pointer; }
+.sdr button {
+    white-space: normal;
+    transition: background-color .16s, border-color .16s;
+}
+.sdr button:disabled { cursor: default; opacity: .4; }
+.sdr button:enabled:hover { border-color: var(--sdr-accent); }
+.sdr :focus-visible { outline: 2px solid #bfb6ff; outline-offset: 2px; }
+.sdr button[aria-pressed="true"] {
+    color: var(--sdr-accent);
+    border-color: var(--sdr-accent);
+    background-color: rgb(255 180 115 / 12%);
+}
+.sdr button.sdr-primary {
+    font-weight: 650;
+    background: linear-gradient(110deg, #ffddb5, #ffad91);
+    color: #311b19;
+    border-color: transparent;
+}
+.sdr button.sdr-primary:enabled:hover { background: #ffe3c2; }
+.sdr-row, .sdr-toggle, .sdr-options {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+.sdr-toggle, .sdr-heading, .sdr-status { justify-content: space-between; }
+.sdr-toggle { min-height: 32px; gap: 10px; }
+.sdr-toggle input[type="checkbox"] {
+    margin: 0;
+    width: 18px;
+    height: 18px;
+    accent-color: var(--sdr-accent);
+}
+.sdr-options button { flex: 1 1 auto; border-radius: 16px; }
+.sdr-layout {
+    gap: 6px 12px;
+    padding: 6px 8px;
+    background: rgb(255 203 157 / 7%);
+    border: 1px solid rgb(255 203 157 / 22%);
+    border-radius: 14px;
+}
+.sdr-layout-options {
+    display: grid;
+    grid-auto-flow: column;
+    grid-auto-columns: 1fr;
+    flex: 1 1 14em;
+    gap: 5px;
+}
+.sdr-layout-options button { padding: 7px 4px; font-weight: 650; }
+.sdr-layout-options button[aria-pressed="true"] { background: var(--sdr-accent); color: #311b19; }
+.sdr-style-note { padding: 4px 0; line-height: 1.55; font-size: .9em; overflow-wrap: anywhere; }
+.sdr-style-note summary { cursor: pointer; }
+.sdr-style-note p { margin-block: .5em; }
+.sdr-controls, .sdr-editor { display: grid; gap: 10px; }
+.sdr-quick {
+    background: rgb(26 27 37 / 96%);
+    border: 1px solid var(--sdr-edge);
+    border-radius: 20px;
+    margin: 4px auto;
+    flex: none;
+    max-width: calc(100% - 12px);
+    max-height: 48dvh;
+    overflow: auto;
+}
+.sdr-quick > summary {
+    padding: 5px 14px;
+    color: var(--sdr-accent);
+    text-align: center;
+    list-style: none;
+}
+.sdr-quick > summary::-webkit-details-marker { display: none; }
+.sdr-quick > summary::after { content: ' ⌄'; opacity: .75; }
+.sdr-quick[open] { width: min(100%, 650px); border-radius: 15px; }
+.sdr-quick[open] > summary::after { content: ' ⌃'; }
+.sdr-quick .sdr-controls, .sdr-settings { padding: 6px 12px 12px; }
+.sdr-settings { background: var(--sdr-surface); border-radius: 12px; }
+.sdr-settings details { margin-top: 10px; }
+.sdr-settings select { width: 100%; margin-top: 6px; background: #30323f; }
+.sdr-note { font-size: .93em; color: #d9d6e8; margin: 8px 0; }
+.sdr-diagnostic {
+    display: block;
+    margin: 10px 0 16px;
+    color: #c0bdcf;
+    font: .87em/1.5 ui-monospace, Consolas, monospace;
+}
+.sdr .sdr-copy { width: 100%; margin-top: 10px; min-height: 9em; }
+.sdr-inlining, .sdr-preflight {
+    padding: 9px 12px;
+    border-radius: 12px;
+    font-size: .94em;
+    background: #353544;
+    color: #e4e1f2;
+}
+.sdr-inlining, .sdr-preflight[data-state="warning"] {
+    background: #48362d;
+    color: #ffe0bf;
+    border: 1px solid #876046;
+}
+.sdr-preflight[data-state="ready"] { background: #203e39; color: #c5f4e2; }
+.sdr-inlining span, .sdr-preflight span { flex: 1 1 16em; }
+.sdr-inlining button, .sdr-preflight button { padding: 4px 9px; border-color: currentColor; }
+.sdr-estimate { color: #d7d4e9; font-size: .94em; font-variant-numeric: tabular-nums; }
+.sdr-editor .sdr-options button { line-height: 1.4; min-height: 3.4em; border-radius: 12px; }
+.sdr-editor .sdr-durations button { min-height: 2.5em; font-weight: 650; border-radius: 11px; }
+.sdr-editor .sdr-durations button[aria-pressed="true"] { background: var(--sdr-accent); color: #311b19; }
+.sdr-editor .sdr-camera-modes button { min-height: 2.5em; border-radius: 11px; font-size: .95em; }
+.sdr-editor .sdr-start:disabled { opacity: 1; background: #484854; color: #dbd9e4; }
+.sdr-status { padding-top: 8px; border-top: 1px solid var(--sdr-edge); }
+.sdr-status button { font-size: .95em; padding: 4px 8px; }
+.sdr-status button:first-child { background: transparent; border-color: transparent; }
+
+.sdr-tools, .sdr-progress {
+    margin: 8px var(--mes-right-spacing, 6px) 5px 0;
+    max-width: 100%;
+}
+.sdr-tools button { padding: 5px 9px; background-color: #2b2c37; }
+.mes_button.sdr-camera { border: none; background: transparent; opacity: .85; }
+#chat .mes .sd_message_gen.sdr-busy {
+    color: #ffcb9d;
+    opacity: 1;
+    animation: sdr-spin 1.3s linear infinite;
+}
+@keyframes sdr-spin { to { transform: rotate(360deg); } }
+.sdr-progress {
+    border: 1px solid var(--sdr-edge);
+    background: var(--sdr-surface);
+    border-radius: 12px;
+    padding: 9px 12px;
+}
+.sdr-progress span { flex: 1 1 10em; }
+.sdr-progress small { color: #d3d0e4; font-variant-numeric: tabular-nums; }
+.sdr-progress button { color: #ffb9b2; padding: 3px 8px; }
+.sdr-progress progress {
+    display: block;
+    width: 100%;
+    height: 7px;
+    margin-top: 6px;
+    accent-color: var(--sdr-accent);
+}
+.sdr-progress progress:indeterminate {
+    appearance: none;
+    background: linear-gradient(90deg, #444353 25%, #ffcb9d 50%, #444353 75%) 0 0 / 200% 100%;
+    animation: sdr-wait 1.6s linear infinite;
+    border: none;
+    border-radius: 8px;
+    overflow: hidden;
+}
+.sdr-progress progress:indeterminate::-webkit-progress-bar { background: transparent; }
+@keyframes sdr-wait { to { background-position: -200% 0; } }
+
+/* showModal() keeps the workshop above card overlays. Later native dialogs
+   retain their own top-layer order. Scope fallback stacking to this dialog. */
+dialog.sdr-dialog[open] { z-index: 2147483647; }
+dialog.sdr-dialog {
+    margin: auto;
+    width: min(860px, 96vw);
+    max-width: 96vw;
+    max-height: 92dvh;
+    overflow: auto;
+    overscroll-behavior: contain;
+    padding: clamp(12px, 2vw, 22px);
+    background: linear-gradient(140deg, #2c2936, #191b24 54%);
+    border: 1px solid var(--sdr-edge);
+    border-radius: 20px;
+    box-shadow: 0 20px 90px #0009;
+}
+dialog.sdr-compact { width: min(410px, 92vw); }
+dialog.sdr-dialog::backdrop {
+    z-index: 2147483646;
+    background: rgb(6 7 12 / 72%);
+    backdrop-filter: blur(4px);
+}
+.sdr-heading { margin-bottom: 14px; }
+.sdr-heading strong { font-size: 1.18em; }
+.sdr-editor[inert] { opacity: .65; }
+.sdr-panels, .sdr-editor .sdr-options {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    align-items: stretch;
+    gap: clamp(5px, 1vw, 12px);
+}
+.sdr-editor .sdr-durations, .sdr-editor .sdr-camera-modes { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.sdr-tile { position: relative; }
+.sdr-single-editor {
+    grid-template-columns: minmax(0, 4fr) minmax(0, 5fr);
+    align-items: start;
+    column-gap: clamp(12px, 2vw, 24px);
+}
+.sdr-single-editor .sdr-preflight { grid-column: 1 / -1; }
+.sdr-video-options, .sdr-preview { display: grid; gap: 10px; }
+.sdr-single-editor .sdr-options { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.sdr-single-editor .sdr-durations, .sdr-single-editor .sdr-camera-modes { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.sdr-preview { justify-items: center; }
+.sdr-preview img {
+    display: block;
+    width: auto;
+    height: auto;
+    max-width: 100%;
+    max-height: 54dvh;
+    object-fit: contain;
+    border-radius: 12px;
+}
+.sdr-preview .sdr-redraw { color: var(--sdr-accent); padding-inline: 20px; }
+.sdr-tile .sdr-pick {
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    height: 100%;
+    border: 2px solid var(--sdr-edge);
+    border-radius: 13px;
+    overflow: hidden;
+    padding: 0;
+    text-align: left;
+}
+.sdr-pick img {
+    width: 100%;
+    aspect-ratio: 4/3;
+    object-fit: contain;
+    background: #13141b;
+}
+.sdr-badge, .sdr-tile .sdr-redraw {
+    position: absolute;
+    top: 7px;
+    background: #141420ed;
+    padding: 4px 7px;
+    font-size: .9em;
+    border-radius: 8px;
+}
+.sdr-badge { left: 7px; }
+.sdr-tile button.sdr-redraw { right: 7px; background-color: #141420ed; color: #fff3e6; }
+.sdr-description {
+    margin: 8px;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+}
+.sdr-editor details { padding: 7px 0; }
+.sdr-field { display: block; margin: 8px 0; }
+.sdr-field textarea { width: 100%; display: block; resize: vertical; }
+.sdr-editor .sdr-start { padding: 11px; }
+.sdr-working img { display: block; margin: auto; max-width: 100%; max-height: 58dvh; border-radius: 14px; }
+@media (max-width: 660px) {
+    .sdr-single-editor { grid-template-columns: minmax(0, 1fr); }
+    .sdr-preview img { max-height: 38dvh; }
+    .sdr-editor .sdr-options { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .sdr-editor .sdr-camera-modes { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .sdr-editor .sdr-options button { padding: 7px 4px; border-radius: 10px; }
+    .sdr-tile button.sdr-redraw { top: auto; bottom: 4px; right: 4px; left: 4px; padding: 5px 0; }
+    .sdr-tile .sdr-pick { padding-bottom: 36px; }
+    .sdr-description { font-size: 12px; margin: 5px; }
+    .sdr-badge { left: 4px; top: 4px; padding: 2px 4px; }
+    .sdr-tools button { flex-grow: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+    #chat .mes .sd_message_gen.sdr-busy, .sdr-progress progress:indeterminate { animation: none; }
+}

@@ -1,0 +1,35 @@
+{
+  "exe": "<POLYSTRATA_ROOT>\\engine-poly\\strata-poly.exe",
+  "args": [
+    "--model",
+    "<LOCAL_MODELS_DIR>\\RPBizkit-Gemma4-v2-26B-A4B.Q8_0.gguf",
+    "--max-context",
+    "73728",
+    "--expert-profile",
+    "<GEMMA_EXPERT_PROFILE>",
+    "--draft-model",
+    "<GEMMA_DRAFT_MODEL>",
+    "--conversation-cache-mib",
+    "auto",
+    "--prompt-batch",
+    "2048",
+    "--kv",
+    "int8",
+    "--vram-reserve-mib",
+    "1280",
+    "--vram-pool"
+  ],
+  "cwd": "<POLYSTRATA_ROOT>",
+  "tokenizer": "<GEMMA_TOKENIZER>",
+  "model_name": "rpbizkit-gemma4-v2-26b-a4b.q8_0",
+  "display_name": "RPBizkit-Gemma4-v2-26B-A4B.Q8_0 (Tavern RP 72K)",
+  "log": "<ST_RUNTIME_DIR>\\gemma4-rp-fast.log",
+  "lib_dirs": [
+    "<POLYSTRATA_LIB_DIR>"
+  ],
+  "reasoning_effort": "off",
+  "port": 8097,
+  "gpu": 0,
+  "gpus_asked": true,
+  "open_browser": false
+}
