@@ -1,0 +1,57 @@
+name: Verify release
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+# Keep node_modules beside the checkout so the release gate can reject it inside the tree.
+jobs:
+  verify-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: source/package-lock.json
+      - name: Ensure FFmpeg and FFprobe are available
+        shell: pwsh
+        run: |
+          if (!(Get-Command ffmpeg -ErrorAction SilentlyContinue) -or !(Get-Command ffprobe -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg --yes --no-progress
+          }
+      - run: Copy-Item -Path source/package.json, source/package-lock.json -Destination .
+        shell: pwsh
+      - run: npm ci
+      - run: node scripts/verify-repo.mjs --strict
+        working-directory: source
+
+  verify-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: source/package-lock.json
+      - name: Ensure FFmpeg and FFprobe are available
+        run: |
+          if ! command -v ffmpeg || ! command -v ffprobe; then
+            sudo apt-get update
+            sudo apt-get install -y ffmpeg
+          fi
+      - run: cp source/package.json source/package-lock.json .
+      - run: npm ci
+      - run: node scripts/verify-repo.mjs --strict
+        working-directory: source
