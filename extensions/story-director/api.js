@@ -82,6 +82,7 @@ async function request(path, signal, body, root = base) {
             method: body === undefined ? 'GET' : 'POST',
             headers: SillyTavern.getContext().getRequestHeaders(),
             mode: 'same-origin', credentials: 'same-origin', redirect: 'error', cache: 'no-store',
+            keepalive: path === '/dismissals',
             body: JSON.stringify(body), signal: controller.signal,
         });
         const data = await response.json().catch(() => null);
@@ -118,6 +119,9 @@ export const api = {
     submitVideo: (body, signal) => request('/jobs/video', signal, body),
     job: (jobId, signal) => request('/jobs/' + id(jobId), signal),
     pending: (chatId, signal) => request('/jobs?chatId=' + encodeURIComponent(chatId) + '&pendingOnly=1', signal),
+    dismissals: (chatId, signal) => request('/dismissals?chatId=' + encodeURIComponent(chatId), signal),
+    dismiss: body => request('/dismissals', undefined, body),
+    ackDismissal: (body, signal) => request('/dismissals/ack', signal, body),
     cancel: (jobId, signal) => request('/jobs/' + id(jobId) + '/cancel', signal, {}),
     ack: (jobId, signal) => request('/jobs/' + id(jobId) + '/ack', signal, {}),
     release: signal => request('/gpu/release', signal, {}),

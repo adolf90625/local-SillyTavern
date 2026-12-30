@@ -147,8 +147,8 @@ export function comicRequest(ctx, binding, settings, rerollPanel = null, config)
 
 function isAssetUrl(url, video) {
     const format = video
-        ? /^\/user\/files\/story-director\/[\w.-]+\.mp4$/
-        : /^\/user\/images\/story-director\/[\w-]+\/(?:strip|panel-[123])\.png$/;
+        ? /^\/user\/files\/story-director\/sdv-[\w-]{1,80}\.mp4$/
+        : /^\/user\/images\/story-director\/sdc-[\w-]{1,80}\/(?:strip|panel-[123])\.png$/;
     return typeof url === 'string' && format.test(url);
 }
 
@@ -167,11 +167,12 @@ function remember(info, key, value) {
 
 export function attachmentState(extra, job) {
     const info = extra?.storyDirector;
-    if (!Array.isArray(info?.jobIds) || !info.jobIds.includes(job.jobId)) return;
     const url = job.kind === 'video' ? job.result.videoUrl : job.result.stripUrl;
+    if (info?.dismissedUrls?.includes(url)) return 'deleted';
+    if (!Array.isArray(info?.jobIds) || !info.jobIds.includes(job.jobId)) return;
     if (Array.isArray(extra.media) && extra.media.some(item => item?.url === url)) return 'attached';
     // Older chats only recorded the latest comic and video URLs.
-    if (info.stripUrl === url || info.videoUrl === url || info.dismissedUrls?.includes(url) ||
+    if (info.stripUrl === url || info.videoUrl === url ||
         (Array.isArray(info.attachedUrls) && info.attachedUrls.includes(url))) return 'deleted';
 }
 
@@ -190,34 +191,54 @@ function comicsOf(info) {
     return comics;
 }
 
-function selectComic(info, media) {
-    const present = new Set(media?.map(item => item?.url));
-    info.comics = comicsOf(info).filter(c => present.has(c.stripUrl));
-    let latest;
-    for (const comic of info.comics) {
-        if (!latest || comic.startedAt >= latest.startedAt) latest = comic;
+// The gallery is authoritative even on old messages with no attachment history.
+// Only a strip or the main image of a single-image comic can open the studio.
+export function galleryComics(message) {
+    const info = branchRecord(message);
+    if (!info || !Array.isArray(message.extra.media)) return [];
+    const history = new Map((Array.isArray(info.comics) ? info.comics : []).map(c => [c?.stripUrl, c]));
+    const seen = new Set(Array.isArray(info.dismissedUrls) ? info.dismissedUrls : []);
+    const comics = [];
+    for (const item of message.extra.media) {
+        const stripUrl = item?.url;
+        if (seen.has(stripUrl) || !isAssetUrl(stripUrl, false) || !/\/(?:strip|panel-1)\.png$/.test(stripUrl)) continue;
+        seen.add(stripUrl);
+        const comicId = stripUrl.split('/').at(-2);
+        const comic = { comicId, stripUrl, layout: stripUrl.endsWith('/strip.png') ? '3panel' : 'single' };
+        const saved = history.get(stripUrl);
+        if (saved?.comicId === comicId && Number.isFinite(saved.startedAt) && saved.startedAt > 0) comic.startedAt = saved.startedAt;
+        comics.push(comic);
     }
-    // Before per-comic metadata, only a unique recorded main image is unambiguous.
-    if (!latest) {
-        const candidates = (media ?? []).filter(item =>
-            (item?.source === MEDIA_SOURCE.GENERATED || info.attachedUrls?.includes(item?.url)) &&
-            /^\/user\/images\/story-director\/sdc-[\w-]+\/(?:strip|panel-1)\.png$/.test(item.url));
-        if (candidates.length === 1) {
-            const stripUrl = candidates[0].url;
-            latest = { comicId: stripUrl.split('/').at(-2), stripUrl,
-                layout: stripUrl.endsWith('/panel-1.png') ? 'single' : '3panel', startedAt: 0 };
-            info.comics.push(latest);
-        }
-    }
-    if (latest) {
-        Object.assign(info, { comicId: latest.comicId, stripUrl: latest.stripUrl,
-            layout: latest.layout, comicStartedAt: latest.startedAt });
-    } else {
-        for (const key of ['comicId', 'stripUrl', 'layout', 'comicStartedAt']) delete info[key];
-    }
-    if (info.videoUrl && !present.has(info.videoUrl)) {
-        for (const key of ['videoId', 'videoUrl', 'videoStartedAt']) delete info[key];
-    }
+    return comics;
+}
+
+function preferredComic(info, comics) {
+    if (comics.length <= 1) return comics[0];
+    const picked = comics.find(c => c.stripUrl === info.pickedUrl);
+    if (picked) return picked;
+    const dated = comics.filter(c => c.startedAt);
+    const latest = dated.sort((a, b) => b.startedAt - a.startedAt)[0];
+    if (!latest || latest.startedAt === dated[1]?.startedAt) return;
+    // A new generation can have been added to a gallery with undated images.
+    // Never promote a partial time record to replace a deleted selection.
+    if (dated.length === comics.length || latest.stripUrl === info.stripUrl) return latest;
+}
+
+function setComic(info, comic) {
+    for (const key of ['comicId', 'stripUrl', 'layout', 'comicStartedAt']) delete info[key];
+    if (info.pickedUrl !== comic?.stripUrl) delete info.pickedUrl;
+    if (!comic) return;
+    Object.assign(info, { comicId: comic.comicId, stripUrl: comic.stripUrl, layout: comic.layout });
+    if (comic.startedAt) info.comicStartedAt = comic.startedAt;
+}
+
+export function pickComic(message, url) {
+    const choice = galleryComics(message).find(c => c.stripUrl === url);
+    if (!choice) return false;
+    const info = branchRecord(message);
+    info.pickedUrl = url;
+    setComic(info, choice);
+    return true;
 }
 
 // ST branches from swipe_info, but its gallery delete edits the live extra only.
@@ -231,7 +252,7 @@ export function syncDeletedMedia(message, deletedUrl, { pending = [], onRemoved 
     const extra = message.extra;
     if (extra.media != null && !Array.isArray(extra.media)) return false;
     const removed = new Set();
-    for (const { url, jobIds } of pending) {
+    for (const { url, jobIds = [] } of pending) {
         if (!isGeneratedUrl(url)) continue;
         const index = extra.media?.findIndex(item => item?.url === url);
         if (index >= 0) {
@@ -249,21 +270,29 @@ export function syncDeletedMedia(message, deletedUrl, { pending = [], onRemoved 
     }
     for (const url of [info.stripUrl, info.videoUrl]) if (missing(url)) removed.add(url);
     for (const comic of Array.isArray(info.comics) ? info.comics : []) {
-        if (missing(comic.stripUrl)) removed.add(comic.stripUrl);
+        if (missing(comic?.stripUrl)) removed.add(comic.stripUrl);
     }
     if (snapshot?.storyDirector && Array.isArray(snapshot.media)) {
         for (const item of snapshot.media) if (missing(item?.url)) removed.add(item.url);
     }
-    // An old video can carry a comic ID alone. Without a source image it
-    // cannot be used for a new video or reroll, and proves no deletion.
-    const orphan = info.comicId && !info.stripUrl;
-    if ((!removed.size && !orphan) || (deletedUrl && !removed.has(deletedUrl))) return false;
+    if (deletedUrl && !removed.has(deletedUrl)) return false;
+    const comics = galleryComics(message);
+    const selected = preferredComic(info, comics);
+    // An already ambiguous gallery may predate both attachment history and
+    // swipe snapshots. Remember its URLs so the next deletion has an owner.
+    const missingHistory = comics.length > 1 && comics.length !== info.comics?.length;
+    if (!removed.size && !missingHistory && info.comicId === selected?.comicId && info.stripUrl === selected?.stripUrl &&
+        (comics.length !== 1 || info.layout === selected.layout)) return false;
     for (const url of removed) {
         remember(info, 'attachedUrls', url);
         remember(info, 'dismissedUrls', url);
     }
     if (removed.size) onRemoved?.(removed);
-    selectComic(info, extra.media);
+    info.comics = comics;
+    setComic(info, selected);
+    if (info.videoUrl && !current.has(info.videoUrl)) {
+        for (const key of ['videoId', 'videoUrl', 'videoStartedAt']) delete info[key];
+    }
     if (!swipe) return true;
     swipe.extra ??= {};
     swipe.extra.storyDirector = structuredClone(info);
@@ -312,8 +341,9 @@ export function attachResult(ctx, job) {
         const existing = info.comics.find(c => c.stripUrl === url);
         const comic = { comicId: result.comicId, stripUrl: url, layout, startedAt: time };
         if (!existing) info.comics.push(comic);
-        else if (time >= existing.startedAt) Object.assign(existing, comic);
+        else if (time >= (existing.startedAt ?? 0)) Object.assign(existing, comic);
         if (time >= (info.comicStartedAt ?? 0)) {
+            delete info.pickedUrl;
             Object.assign(info, { comicId: result.comicId, stripUrl: url, layout, comicStartedAt: time });
         }
     } else if (time >= (info.videoStartedAt ?? 0)) {
@@ -321,6 +351,5 @@ export function attachResult(ctx, job) {
     }
     remember(info, 'jobIds', jobId);
     remember(info, 'attachedUrls', url);
-    if (info.dismissedUrls?.includes(url)) info.dismissedUrls = info.dismissedUrls.filter(item => item !== url);
     return { ...target, added };
 }

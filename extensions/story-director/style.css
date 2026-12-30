@@ -242,6 +242,8 @@ dialog.sdr-dialog::backdrop {
     object-fit: contain;
     background: #13141b;
 }
+.sdr-comic-picker { grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr)); }
+.sdr-comic-picker img { max-height: 42dvh; }
 .sdr-badge, .sdr-tile .sdr-redraw {
     position: absolute;
     top: 7px;

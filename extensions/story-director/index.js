@@ -3,9 +3,9 @@ import { IMAGE_OVERSWIPE, SCROLL_BEHAVIOR } from '../../../constants.js';
 import { api, ApiError, chinese } from './api.js';
 import {
     attachmentState, attachResult, branchRecord, comicRequest, createBinding, defaults,
-    isGeneratedUrl, locate, mediaBinding, sameTarget, syncDeletedMedia,
+    galleryComics, isGeneratedUrl, locate, mediaBinding, pickComic, sameTarget, syncDeletedMedia,
 } from './binding.js';
-import { createProgress, decorate, mountControls, openStudio, showIssue } from './ui.js';
+import { createProgress, decorate, mountControls, openComicPicker, openStudio, showIssue } from './ui.js';
 import { fallbackCapabilities, mediaInlined, reconcile, turnOffInlining, validCapabilities } from './config.js';
 
 const context = () => SillyTavern.getContext();
@@ -21,6 +21,7 @@ let config = fallbackCapabilities;
 reconcile(settings, config);
 let session = new AbortController();
 let studio;
+let picker;
 let opening = false;
 let submitting = false;
 let releasing = false;
@@ -68,8 +69,10 @@ function change(key, value) {
             renderRows();
         }
         session = new AbortController();
-        if (value) syncCapabilities();
-        refreshChat();
+        if (value) {
+            syncCapabilities();
+            refreshChat();
+        } else resetRemovalChecks();
     }
     controls.refresh();
     context().saveSettingsDebounced();
@@ -144,8 +147,7 @@ function rowFor(index) {
 
 function galleryComic(message) {
     const info = branchRecord(message);
-    if (info?.comicId && info.stripUrl && Array.isArray(message.extra.media) &&
-        message.extra.media.some(item => item?.url === info.stripUrl)) return info;
+    if (info?.comicId && galleryComics(message).some(c => c.stripUrl === info.stripUrl && c.comicId === info.comicId)) return info;
 }
 
 function renderRows() {
@@ -165,14 +167,14 @@ function renderRows() {
     }
     for (const row of document.querySelectorAll('#chat .mes[mesid]')) {
         const message = ctx.chat[Number(row.getAttribute('mesid'))];
-        let record = galleryComic(message);
-        if (!record && branchRecord(message)?.comicId) {
-            reconcileMedia([message], { rendering: true });
-            record = galleryComic(message);
-        }
-        const show = settings.enabled && Boolean(record?.comicId);
-        decorate(row, show, active.has(row), () => choosePanel(row), panel => paint(row, panel), record?.layout);
+        if (branchRecord(message)) reconcileMedia([message], { rendering: true });
+        const record = galleryComic(message);
+        const ambiguous = !record && galleryComics(message).length > 1;
+        decorate(row, settings.enabled && Boolean(record || ambiguous), active.has(row),
+            () => choosePanel(row), panel => paint(row, panel), ambiguous ? 'pick' : record?.layout);
     }
+    if (picker?.dialog.open && (!settings.enabled || removalTarget(ctx, picker.binding)?.message !== picker.message ||
+        galleryComics(picker.message).length < 2 || galleryComic(picker.message))) picker.dialog.close();
     if (studio?.dialog.open && galleryComic(locate(ctx, studio.binding)?.message)?.comicId !== studio.comicId) {
         studio.dialog.close();
     }
@@ -212,12 +214,31 @@ document.addEventListener('click', event => {
 }, true);
 
 async function choosePanel(row) {
-    if (opening || studio?.dialog.open) return;
+    const chat = context().chat;
+    if (dismissalLoad) await dismissalLoad;
+    if (dismissalLoad || context().chat !== chat) return;
+    if (dismissalUnavailable) return toastr.warning('暂时无法核对已删除的作品，请稍后重试。');
+    if (opening || studio?.dialog.open || picker?.dialog.open) return;
     const binding = bindRow(row);
     if (!binding) return;
     const { signal } = session;
-    const comicId = galleryComic(locate(context(), binding)?.message)?.comicId;
-    if (!comicId) return;
+    const message = removalTarget(context(), binding)?.message;
+    const comicId = galleryComic(message)?.comicId;
+    if (!comicId) {
+        const comics = galleryComics(message);
+        if (comics.length < 2) return;
+        const dialog = openComicPicker(comics, choice => {
+            const target = removalTarget(context(), binding);
+            if (signal.aborted || dismissalLoad || dismissalUnavailable || !row.isConnected || target?.message !== message ||
+                target.index !== Number(row.getAttribute('mesid')) || !pickComic(message, choice.stripUrl)) return;
+            syncMesToSwipe(target.index);
+            renderRows();
+            choosePanel(row);
+        });
+        picker = { dialog, binding, message };
+        dialog.addEventListener('close', () => { if (picker?.dialog === dialog) picker = undefined; }, { once: true });
+        return;
+    }
     opening = true;
     try {
         const comic = await api.comic(comicId, signal);
@@ -271,7 +292,9 @@ async function saveVerified(ctx, binding, message, signal, { check, readOnly, re
 async function submit(binding, options) {
     const { view, video, panel } = options;
     const { signal } = session;
-    if (!settings.enabled || (view && !view.dialog.open)) return;
+    if (dismissalLoad) await dismissalLoad;
+    if (signal.aborted || dismissalLoad || !settings.enabled || (view && !view.dialog.open)) return;
+    if (dismissalUnavailable && (video || panel)) return toastr.warning('暂时无法核对已删除的作品，请稍后重试。');
     if (submitting) return toastr.info('正在提交上一项任务，请稍候。');
     const retry = () => submit(binding, options);
     const kind = video ? 'video' : 'comic';
@@ -379,6 +402,8 @@ function track(job, view, panel) {
 
 async function finish(task) {
     const { job, signal, view, panel } = task;
+    if (dismissalLoad) await dismissalLoad;
+    if (signal.aborted || dismissalLoad || dismissalUnavailable || pendingRemovals().some(item => matchesRemoval(job, item))) return;
     const ctx = context();
     const attached = attachResult(ctx, job);
     if (!attached) {
@@ -499,23 +524,36 @@ async function poll(task) {
     }
 }
 
-// Keep only removal intent in tab storage, never a copy of the message or chat.
+// Retain only the target and asset identifiers. Tab storage also covers older servers.
 const removalQueues = new Map();
 const removalChecks = new Map();
+const dismissalPosts = new WeakMap();
+let dismissalLoad;
+let dismissalUnavailable = false;
+let lastRemovalWarning = -Infinity;
 const retryDelays = [1000, 3000, 10000];
 const removalKey = 'storyDirector.pendingDeletions';
 const groupPrefix = removalKey + '.group.';
+
+function validRemoval(item) {
+    return typeof item?.chatId === 'string' && item.chatId && typeof item.characterAvatar === 'string' &&
+        typeof item.messageUid === 'string' && /^[\w-]{1,128}$/.test(item.messageUid) &&
+        Number.isSafeInteger(item.swipeId) && item.swipeId >= 0 && isGeneratedUrl(item.url) &&
+        Array.isArray(item.jobIds) && item.jobIds.every(validJobId);
+}
+
+function validJobId(id) {
+    return typeof id === 'string' && /^sdj-[\w-]{1,80}$/.test(id);
+}
 
 function removalQueue({ groupId }) {
     // Single and group chats can share a filename and an avatar.
     const key = groupId == null ? removalKey : groupPrefix + groupId;
     if (removalQueues.has(key)) return removalQueues.get(key);
-    const queue = { key, entries: [] };
+    const queue = { key, groupId: groupId == null ? undefined : String(groupId), entries: [] };
     try {
         const stored = JSON.parse(sessionStorage.getItem(key) ?? '[]');
-        queue.entries = stored.filter(item => typeof item?.chatId === 'string' && typeof item.characterAvatar === 'string' &&
-            typeof item.messageUid === 'string' && Number.isInteger(item.swipeId) && item.swipeId >= 0 &&
-            isGeneratedUrl(item.url) && Array.isArray(item.jobIds) && item.jobIds.every(id => typeof id === 'string'));
+        queue.entries = stored.filter(validRemoval);
     } catch { /* Storage may be unavailable. Keep retrying in memory. */ }
     removalQueues.set(key, queue);
     return queue;
@@ -542,6 +580,41 @@ function storeRemovals({ key, entries }) {
     } catch { /* Storage may be unavailable. */ }
 }
 
+function dismissalBody({ groupId }, { chatId, characterAvatar, messageUid, swipeId, url, jobIds }) {
+    const binding = { chatId, characterAvatar, messageUid, swipeId };
+    if (groupId != null) binding.groupId = groupId;
+    const comicId = url.startsWith('/user/images/') && url.split('/').at(-2);
+    return { binding, url, jobIds: jobIds.slice(-512), ...(comicId && { comicId }) };
+}
+
+// Start a keepalive write before the native save. The tab may close before
+// verification, and a later ACK must never overtake this POST.
+function backUpRemoval(queue, entry) {
+    if (!api.dismiss || dismissalPosts.has(entry)) return;
+    const post = Promise.resolve().then(() => api.dismiss(dismissalBody(queue, entry)))
+        .catch(() => { dismissalPosts.delete(entry); });
+    dismissalPosts.set(entry, post);
+}
+
+function importDismissals(chatId, records) {
+    const changed = new Set();
+    for (const record of records) {
+        if (record?.binding?.chatId !== chatId) continue;
+        const { groupId, characterAvatar, messageUid, swipeId } = record.binding;
+        if (groupId != null && typeof groupId !== 'string') continue;
+        const item = { chatId, characterAvatar, messageUid, swipeId, url: record.url, jobIds: record.jobIds ?? [] };
+        if (!validRemoval(item)) continue;
+        const queue = removalQueue({ groupId });
+        const known = queue.entries.find(e => sameTarget(e, item) && e.url === item.url);
+        if (known) known.jobIds = [...new Set([...known.jobIds, ...item.jobIds])];
+        else queue.entries.push(item);
+        const entry = known ?? item;
+        if (!dismissalPosts.has(entry)) dismissalPosts.set(entry, Promise.resolve());
+        changed.add(queue);
+    }
+    for (const queue of changed) storeRemovals(queue);
+}
+
 // Job delivery tolerates a renumbered swipe. Never replay a deletion onto one.
 function removalTarget(ctx, binding) {
     const target = locate(ctx, binding);
@@ -552,7 +625,7 @@ function removalTarget(ctx, binding) {
 
 function matchesRemoval(job, entry) {
     const url = job.kind === 'video' ? job.result?.videoUrl : job.result?.stripUrl;
-    return entry.url === url && entry.jobIds.includes(job.jobId) && sameTarget(entry, job.binding);
+    return entry.url === url && (!entry.jobIds.length || entry.jobIds.includes(job.jobId)) && sameTarget(entry, job.binding);
 }
 
 function removalSaved(extra, message, entries) {
@@ -571,26 +644,47 @@ async function verifyRemovals(entries, attempt = 0, readOnly = false) {
     const ctx = context();
     const queue = removalQueue(ctx);
     const target = removalTarget(ctx, binding);
-    if (!settings.enabled || !target || !queue.entries.includes(binding)) return;
+    if (!target || !queue.entries.includes(binding)) return;
     const { message } = target;
     const { signal } = session;
     clearTimeout(removalChecks.get(binding)?.timer);
     const check = {};
     removalChecks.set(binding, check);
+    const current = () => removalChecks.get(binding) === check && !signal.aborted &&
+        removalQueue(context()) === queue && removalTarget(context(), binding)?.message === message;
     const saved = await saveVerified(ctx, binding, message, signal, {
         check: extra => removalSaved(extra, message, entries), readOnly, resolve: removalTarget,
     });
-    if (removalChecks.get(binding) !== check) return;
-    removalChecks.delete(binding);
-    if (signal.aborted || removalQueue(context()) !== queue || removalTarget(context(), binding)?.message !== message) return;
+    if (!current()) return;
     if (saved) {
-        queue.entries = queue.entries.filter(item => !entries.includes(item));
-        storeRemovals(queue);
+        // Both acknowledgements depend on disk verification, independently.
         recover(entries);
-    } else if (attempt < retryDelays.length) {
-        check.timer = setTimeout(() => verifyRemovals(entries, attempt + 1), retryDelays[attempt]);
-        removalChecks.set(binding, check);
+        try {
+            await Promise.all(entries.map(async item => {
+                const post = dismissalPosts.get(item);
+                if (!post || !api.ackDismissal) return;
+                await post;
+                if (current() && dismissalPosts.has(item)) await api.ackDismissal(dismissalBody(queue, item), signal);
+            }));
+            if (!current()) return;
+            removalChecks.delete(binding);
+            queue.entries = queue.entries.filter(item => !entries.includes(item));
+            storeRemovals(queue);
+            return;
+        } catch {
+            if (!current()) return;
+            // A lost server ACK needs a read-back, not another chat write.
+        }
+    } else {
+        if (Date.now() - lastRemovalWarning > 30000) {
+            lastRemovalWarning = Date.now();
+            toastr.warning('删除结果尚未保存到聊天。请保留此标签页，恢复保存后重新打开聊天以同步。');
+        }
+        for (const item of entries) backUpRemoval(queue, item);
     }
+    if (settings.enabled && attempt < retryDelays.length) {
+        check.timer = setTimeout(() => verifyRemovals(entries, attempt + 1, saved), retryDelays[attempt]);
+    } else removalChecks.delete(binding);
 }
 
 function reconcileMedia(messages, { url, nativeSave, loading, rendering } = {}) {
@@ -604,14 +698,17 @@ function reconcileMedia(messages, { url, nativeSave, loading, rendering } = {}) 
             if (removalTarget(ctx, binding)?.message !== message) return;
             for (const removed of urls) {
                 if (queue.entries.some(item => sameTarget(item, binding) && item.url === removed)) continue;
-                const jobIds = [...(message.extra.storyDirector.jobIds ?? [])];
-                queue.entries.push({ ...binding, url: removed, jobIds });
+                const jobs = message.extra.storyDirector.jobIds;
+                const jobIds = Array.isArray(jobs) ? jobs.filter(validJobId) : [];
+                const entry = { ...binding, url: removed, jobIds };
+                queue.entries.push(entry);
+                backUpRemoval(queue, entry);
             }
             changed.add(message);
         } });
     }
     if (changed.size) storeRemovals(queue);
-    if (!settings.enabled || (!loading && !changed.size)) return;
+    if (!loading && !changed.size) return;
     const batches = new Map();
     for (const entry of queue.entries) {
         const target = removalTarget(ctx, entry);
@@ -633,24 +730,27 @@ function reconcileMedia(messages, { url, nativeSave, loading, rendering } = {}) 
             clearTimeout(removalChecks.get(entries[0])?.timer);
             const timer = setTimeout(() => verifyRemovals(entries, 0, true), 0);
             removalChecks.set(entries[0], { timer });
-        } else verifyRemovals(entries);
+        } else verifyRemovals(entries, 0, !settings.enabled && !loading);
     }
-    if (changed.size && !loading && !rendering) renderRows();
+    if (settings.enabled && changed.size && !loading && !rendering) renderRows();
 }
 
 function scheduleRecovery() {
     clearTimeout(recoveryTimer);
     const { chatId, groupId } = context();
     recoveryTimer = setTimeout(() => {
-        if (context().chatId === chatId && context().groupId === groupId) recover();
+        if (context().chatId !== chatId || context().groupId !== groupId) return;
+        if (dismissalUnavailable) refreshChat();
+        else recover();
     }, 5000);
 }
 
 async function recover(verified) {
-    const { chatId, groupId } = context();
-    if (!settings.enabled || !chatId) return;
+    const { chat, chatId, groupId } = context();
+    if (!settings.enabled || !chatId || dismissalLoad || dismissalUnavailable) return;
     const { signal } = session;
-    const current = () => !signal.aborted && context().chatId === chatId && context().groupId === groupId;
+    const current = () => !signal.aborted && !dismissalLoad && !dismissalUnavailable &&
+        context().chat === chat && context().chatId === chatId && context().groupId === groupId;
     // A delayed response can describe jobs already acknowledged by a newer check.
     const waiting = pendingRemovals();
     try {
@@ -679,14 +779,45 @@ async function recover(verified) {
     }
 }
 
-function refreshChat() {
+function resetRemovalChecks() {
     for (const check of removalChecks.values()) clearTimeout(check.timer);
     removalChecks.clear();
-    reconcileMedia(context().chat, { loading: true });
-    if (!settings.enabled) return;
-    renderRows();
+    dismissalLoad = undefined;
+    dismissalUnavailable = false;
+}
+
+async function readDismissals(chatId, signal) {
+    if (!chatId || !api.dismissals) return [];
+    try {
+        const result = await api.dismissals(chatId, signal);
+        return Array.isArray(result?.dismissals) ? result.dismissals : [];
+    } catch (error) {
+        // A missing route on an older server leaves the tab queue usable.
+        // A transient outage needs a fresh read before delivering pending jobs.
+        if (error instanceof ApiError && (!error.status || (error.status >= 500 && error.status !== 501))) return null;
+        return [];
+    }
+}
+
+function refreshChat() {
+    resetRemovalChecks();
+    const { chat, chatId, groupId } = context();
+    const { signal } = session;
     refreshHealth();
-    recover();
+    const load = dismissalLoad = readDismissals(chatId, signal);
+    load.then(records => {
+        if (dismissalLoad !== load) return;
+        dismissalLoad = undefined;
+        const ctx = context();
+        if (signal.aborted || ctx.chat !== chat || ctx.chatId !== chatId || ctx.groupId !== groupId) return;
+        dismissalUnavailable = records === null;
+        if (records) importDismissals(String(chatId), records);
+        reconcileMedia(chat, { loading: true });
+        if (!settings.enabled) return;
+        renderRows();
+        if (dismissalUnavailable) scheduleRecovery();
+        else recover();
+    });
 }
 
 document.getElementById('image_overswipe')?.addEventListener('input', () => { delete settings.previousOverswipe; });

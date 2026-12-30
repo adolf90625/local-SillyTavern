@@ -156,3 +156,20 @@ test('saved chat verification uses the ST read endpoint for each chat type', asy
         assert.equal(init.cache, 'no-store');
     }
 });
+
+test('dismissal requests encode the chat, avoid caching and keep the deletion POST alive', async t => {
+    globalThis.SillyTavern = { getContext: () => ({ getRequestHeaders: () => ({}) }) };
+    t.after(() => delete globalThis.SillyTavern);
+    const calls = t.mock.method(globalThis, 'fetch', async () => Response.json({ ok: true }));
+    const binding = { chatId: '夜晚 & 清晨', characterAvatar: 'a.png', messageUid: 'uid', swipeId: 0 };
+    const entry = { binding, url: '/user/images/story-director/sdc-1/strip.png' };
+    await api.dismiss(entry);
+    await api.dismissals(binding.chatId);
+    await api.ackDismissal(entry);
+    assert.deepEqual(calls.mock.calls.map(({ arguments: [url, init] }) =>
+        [url, init.method, init.cache, init.keepalive, init.body && JSON.parse(init.body)]), [
+        ['/api/plugins/story-director/dismissals', 'POST', 'no-store', true, entry],
+        ['/api/plugins/story-director/dismissals?chatId=' + encodeURIComponent(binding.chatId), 'GET', 'no-store', false, undefined],
+        ['/api/plugins/story-director/dismissals/ack', 'POST', 'no-store', false, entry],
+    ]);
+});

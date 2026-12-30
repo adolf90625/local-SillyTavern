@@ -4,12 +4,13 @@ import { test } from 'node:test';
 import { setImmediate as flush } from 'node:timers/promises';
 import { Script } from 'node:vm';
 import { Jobs } from '../../../plugins/story-director/jobs.mjs';
+import { validateDismissal } from '../../../plugins/story-director/contract.mjs';
 import { ApiError, chinese } from '../api.js';
 import * as binding from '../binding.js';
 import * as config from '../config.js';
 
 // Exercise the entry point and the public job store contract without a host installation.
-// Each reload gets fresh module state. Only the simulated disk, job records and tab storage survive.
+// Each reload gets fresh module state. The server outlives even an empty tab.
 const entry = new Script(readFileSync(new URL('../index.js', import.meta.url), 'utf8')
     .replace(/^import [^;]+;$/gm, '').replace(/^export /gm, ''), { filename: 'index.js' });
 const noop = () => {};
@@ -25,7 +26,7 @@ function removeSwipes(message) {
     for (const key of ['swipe_id', 'swipes', 'swipe_info']) delete message[key];
 }
 
-function fixture({ group = false, single = false } = {}) {
+function fixture({ group = false, single = false, legacyServer = false } = {}) {
     const jobs = new Jobs({ moss: {}, planner: {} });
     const records = new Map();
     const store = {
@@ -37,6 +38,7 @@ function fixture({ group = false, single = false } = {}) {
             swipe_info: [{ extra: { other: 1 } }, { extra: {} }], extra: { unrelated: 'kept' } }],
         storage: new Map(), timers: new Map(), writes: [], requests: [], deleted: [], submissions: [],
         acks: [], attempts: 0, renders: 0, decorations: 0, saves: 0,
+        dismissals: [], warnings: [], dismissalAcks: [], selected: [],
         get message() { return this.ctx.chat[0]; },
     };
     const api = {
@@ -49,7 +51,10 @@ function fixture({ group = false, single = false } = {}) {
             }
             return snapshot;
         },
-        comic: async comicId => ({ comicId, ...binding.defaults }),
+        comic: async comicId => {
+            f.selected.push(comicId);
+            return { comicId, ...binding.defaults };
+        },
         submitComic: async body => {
             const id = f.submissions.push(body);
             const jobId = 'sdj-' + id;
@@ -75,6 +80,20 @@ function fixture({ group = false, single = false } = {}) {
             return jobs.ack(store, id);
         },
     };
+    const matches = (a, b) => binding.sameTarget(a.binding, b.binding) &&
+        a.binding.groupId === b.binding.groupId && a.url === b.url;
+    if (!legacyServer) Object.assign(api, {
+        dismissals: async id => ({ dismissals: copy(f.dismissals.filter(d => d.binding.chatId === id)) }),
+        dismiss: async entry => {
+            if (!f.dismissals.some(d => matches(d, entry))) f.dismissals.push(validateDismissal(copy(entry)));
+            return { ok: true };
+        },
+        ackDismissal: async entry => {
+            f.dismissalAcks.push(validateDismissal(copy(entry)));
+            f.dismissals = f.dismissals.filter(d => !matches(d, entry));
+            return { ok: true };
+        },
+    });
 
     function load() {
         f.timers.clear();
@@ -127,11 +146,14 @@ function fixture({ group = false, single = false } = {}) {
             },
             showIssue: assert.fail,
             decorate: (_, visible) => { f.decorations++; f.tools = visible; },
+            openComicPicker: (comics, choose) => f.picker = {
+                comics, choose, open: true, addEventListener: noop, close() { this.open = false; },
+            },
             openStudio: (binding, comic) => ({ binding, comicId: comic.comicId,
                 dialog: { open: true, addEventListener: noop, close() { this.open = false; } } }),
             mountControls: () => ({ setCapabilities: noop, settingsPanel: noop, setHealth: noop, refresh: noop }),
             createProgress: () => ({ update: noop, node: { remove: noop } }),
-            AbortController, structuredClone, toastr: { warning: noop, info: noop, success: noop, error: assert.fail },
+            AbortController, structuredClone, toastr: { warning: text => f.warnings.push(text), info: noop, success: noop, error: assert.fail },
             setInterval: noop,
             setTimeout(fn, ms) {
                 if (!ms) return setImmediate(fn);
@@ -145,6 +167,7 @@ function fixture({ group = false, single = false } = {}) {
     load();
     f.emit = async (...args) => { await f.ctx.eventSource.emit(...args); await settle(); };
     f.reload = async () => { load(); await f.emit('APP_READY'); };
+    f.fresh = () => { f.storage = new Map(); load(); };
     f.online = async () => { f.app.window.dispatchEvent(new Event('online')); await settle(); };
     f.generate = async options => { await f.app.submit(binding.createBinding(f.ctx, 0), options ?? {}); await settle(); };
     f.select = id => {
@@ -428,7 +451,8 @@ for (const group of [false, true]) {
                 await f.reload();
                 f.reloadDisabled = false;
             }
-            assert.equal(f.requests.length, requests);
+            assert.deepEqual(f.requests.slice(requests), ['dismiss', 'savedChat', 'ackDismissal',
+                ...(reopen ? ['dismissals'] : [])]);
             assert.equal(f.decorations, decorations);
             assert.equal(f.writes.length, writes + 1);
             f.dropAck = false;
@@ -772,17 +796,20 @@ test('A. An orphaned comic ID cannot open the studio or request a reroll', async
     assert.equal(f.submissions.length, 0);
 });
 
-test('B. Gallery changes while disabled update the active swipe without UI, API or chat writes', async () => {
+test('B. Disabled gallery changes only back up the removal and check the native save', async () => {
     const f = fixture();
     await f.generate();
     const [url] = media(f.message.extra);
     f.app.change('enabled', false);
-    const counts = () => [f.requests.length, f.writes.length, f.renders, f.decorations];
+    const requests = f.requests.length;
+    const counts = () => [f.writes.length, f.renders, f.decorations];
     const before = counts();
     f.message.extra.media.splice(0, 1);
     f.mutate([{ target: { matches: () => true, closest: () => row }, removedNodes: [{}] }]);
     await settle();
     assert.deepEqual(counts(), before);
+    assert.deepEqual(f.requests.slice(requests).sort(), ['dismiss', 'savedChat']);
+    assert.equal(f.dismissals[0].url, url);
     assert.deepEqual(active(f.message).storyDirector.dismissedUrls, [url]);
     assert.deepEqual(media(active(f.message)), []);
     assert.ok(f.storage.size);
@@ -832,4 +859,374 @@ test('C. Late pending results cannot repeat a verified deletion or its ACK', asy
     assert.equal(f.writes.length, writes);
     assert.deepEqual(f.acks, ['sdj-1']);
     assert.equal(f.storage.size, 0);
+});
+
+async function requestedComic(f) {
+    const before = f.selected.length;
+    await f.app.choosePanel(row);
+    return f.selected[before] ?? null;
+}
+
+async function pausedRemoval(options = {}) {
+    const f = fixture({ single: true, ...options });
+    f.dropAck = true;
+    await f.generate();
+    f.paused = true;
+    await f.remove({ server: true });
+    f.paused = f.dropAck = false;
+    return f;
+}
+
+for (const event of ['APP_READY', 'CHAT_CHANGED', 'MESSAGE_SWIPED', 'enable']) {
+    test('Fresh group session loads dismissals before pending jobs on ' + event, async () => {
+        const f = await pausedRemoval({ group: true });
+        f.reloadDisabled = event === 'enable';
+        f.fresh();
+        assert.equal(f.storage.size, 0);
+        assert.equal(f.dismissals[0].binding.groupId, 'group');
+        const before = f.requests.length;
+        if (event === 'enable') f.app.change('enabled', true);
+        else await f.emit(event);
+        await settle();
+        const calls = f.requests.slice(before);
+        assert.ok(calls.includes('dismissals') && calls.indexOf('dismissals') < calls.indexOf('pending'));
+        assert.deepEqual(media(f.disk[0].extra), []);
+        assert.deepEqual(media(active(f.disk[0])), []);
+        assert.deepEqual(f.disk[0].swipe_info[0].extra, { other: 1 });
+        assert.deepEqual(f.dismissals, []);
+        assert.deepEqual(f.acks, ['sdj-1']);
+    });
+}
+
+test('A fresh session cannot apply a dismissal to a different group or stale swipe', async () => {
+    const f = await pausedRemoval();
+    f.fresh();
+    const before = copy(f.disk);
+    f.ctx.groupId = 'group';
+    await f.emit('CHAT_CHANGED');
+    assert.deepEqual(f.ctx.chat, before);
+    f.ctx.groupId = null;
+    f.select(0);
+    await f.emit('MESSAGE_SWIPED');
+    assert.deepEqual(f.message.extra, { other: 1 });
+    assert.deepEqual(f.disk, before);
+    assert.deepEqual(f.acks, []);
+    assert.deepEqual(f.dismissalAcks, []);
+    f.select(1);
+    f.staleSwipe = true;
+    await f.emit('MESSAGE_SWIPED');
+    assert.deepEqual(media(f.message.extra), []);
+    assert.equal(media(active(f.disk[0])).length, 1);
+    assert.deepEqual(f.acks, []);
+    assert.deepEqual(f.dismissalAcks, []);
+    f.staleSwipe = false;
+    await f.advance();
+    assert.deepEqual(media(active(f.disk[0])), []);
+    assert.deepEqual(f.dismissals, []);
+    assert.deepEqual(f.acks, ['sdj-1']);
+});
+
+test('The studio and pending jobs wait for a delayed dismissal read, even without optional IDs', async () => {
+    const f = await pausedRemoval();
+    f.fresh();
+    delete f.dismissals[0].jobIds;
+    delete f.dismissals[0].comicId;
+    const read = Promise.withResolvers();
+    f.app.api.dismissals = () => read.promise;
+    const before = f.requests.length;
+    await f.emit('APP_READY');
+    const selected = requestedComic(f);
+    await settle();
+    assert.ok(!f.requests.slice(before).includes('pending'));
+    assert.deepEqual(f.selected, []);
+    read.resolve({ dismissals: copy(f.dismissals) });
+    assert.equal(await selected, null);
+    await settle();
+    assert.deepEqual(f.acks, ['sdj-1']);
+    assert.deepEqual(f.dismissals, []);
+    assert.deepEqual(media(f.disk[0].extra), []);
+});
+
+test('A stale dismissal response cannot edit a replacement chat or acknowledge its jobs', async () => {
+    const f = await pausedRemoval();
+    f.fresh();
+    const read = Promise.withResolvers();
+    const api = f.app.api;
+    const normal = api.dismissals;
+    api.dismissals = () => read.promise;
+    await f.emit('APP_READY');
+    const selection = requestedComic(f);
+    api.dismissals = normal;
+    f.ctx.chatId = 'another';
+    f.ctx.chat = copy(f.disk);
+    await f.emit('CHAT_CHANGED');
+    read.resolve({ dismissals: copy(f.dismissals) });
+    assert.equal(await selection, null);
+    await settle();
+    assert.deepEqual(f.ctx.chat, f.disk);
+    assert.deepEqual(f.acks, []);
+    assert.deepEqual(f.dismissalAcks, []);
+    f.ctx.chatId = chatId;
+    await f.emit('CHAT_CHANGED');
+    assert.deepEqual(media(f.disk[0].extra), []);
+    assert.deepEqual(f.acks, ['sdj-1']);
+});
+
+test('A temporary dismissal outage delays delivery and retries the read before job recovery', async () => {
+    const f = await pausedRemoval();
+    f.fresh();
+    const normal = f.app.api.dismissals;
+    f.app.api.dismissals = async () => { throw new ApiError('暂时不可用', null, 503); };
+    await f.emit('APP_READY');
+    assert.equal(await requestedComic(f), null);
+    assert.deepEqual(f.acks, []);
+    f.app.api.dismissals = normal;
+    await f.advance();
+    assert.deepEqual(f.acks, ['sdj-1']);
+    assert.deepEqual(f.dismissals, []);
+    assert.deepEqual(media(f.disk[0].extra), []);
+});
+
+test('A lost dismissal ACK retries only after another disk read and never repeats the job ACK', async () => {
+    const f = await pausedRemoval();
+    f.fresh();
+    const ack = f.app.api.ackDismissal;
+    f.app.api.ackDismissal = async () => { throw new Error('offline'); };
+    await f.emit('APP_READY');
+    const writes = f.writes.length;
+    assert.deepEqual(media(f.disk[0].extra), []);
+    assert.ok(f.storage.size && f.dismissals.length);
+    assert.deepEqual(f.acks, ['sdj-1']);
+    f.app.api.ackDismissal = ack;
+    await f.advance();
+    assert.equal(f.writes.length, writes);
+    assert.deepEqual(f.acks, ['sdj-1']);
+    assert.deepEqual(f.dismissals, []);
+    assert.equal(f.storage.size, 0);
+});
+
+test('A delayed dismissal POST cannot land after its ACK', async () => {
+    const f = fixture();
+    await f.generate();
+    const pending = Promise.withResolvers();
+    const post = f.app.api.dismiss;
+    f.app.api.dismiss = async entry => { await pending.promise; return post(entry); };
+    await f.remove({ server: true });
+    assert.deepEqual(f.dismissalAcks, []);
+    assert.ok(f.storage.size);
+    pending.resolve();
+    await settle();
+    assert.deepEqual(f.dismissals, []);
+    assert.equal(f.dismissalAcks.length, 1);
+    assert.equal(f.storage.size, 0);
+});
+
+test('Old servers and missing methods preserve tab recovery with a single warning across failed saves', async () => {
+    for (const legacyServer of [true, false]) {
+        const f = fixture({ legacyServer });
+        if (!legacyServer) f.app.api.dismiss = async () => { throw new ApiError('旧版本', null, 404); };
+        await f.generate();
+        f.paused = true;
+        await f.remove({ server: true });
+        for (let i = 0; i < 3; i++) await f.advance();
+        assert.deepEqual(f.dismissals, []);
+        assert.ok(f.storage.size);
+        assert.equal(f.warnings.length, 1);
+        f.paused = false;
+        await f.reload();
+        assert.deepEqual(media(f.disk[0].extra), []);
+        assert.equal(f.storage.size, 0);
+    }
+});
+
+test('A disabled passive deletion of a video survives a fresh session without changing the source comic', async () => {
+    const f = fixture();
+    await f.generate();
+    const [strip] = media(f.message.extra);
+    f.dropAck = true;
+    await f.generate({ video: { comicId: 'sdc-1' } });
+    f.app.change('enabled', false);
+    f.paused = true;
+    await f.remove({ index: 1 });
+    assert.equal(f.dismissals[0].url, '/user/files/story-director/sdv-test.mp4');
+    assert.equal(f.warnings.length, 1);
+    f.dropAck = f.paused = false;
+    f.fresh();
+    await f.emit('APP_READY');
+    for (const extra of [f.disk[0].extra, active(f.disk[0])]) {
+        assert.deepEqual(media(extra), [strip]);
+        assert.equal(extra.storyDirector.videoUrl, undefined);
+    }
+    assert.equal(await requestedComic(f), 'sdc-1');
+    assert.deepEqual(f.acks, ['sdj-1', 'sdj-video']);
+    assert.deepEqual(f.dismissals, []);
+});
+
+for (const mode of ['same', 'new', 'retry', 'normal']) {
+    for (const noSwipe of [false, true]) for (const off of [false, true]) for (const drop of [false, true]) {
+        test(`R3. ${mode} noSwipe=${noSwipe} off=${off} drop=${drop}`, async () => {
+            const f = fixture({ single: true });
+            if (noSwipe) removeSwipes(f.message);
+            f.dropAck = drop;
+            await f.generate();
+            const [url] = media(f.message.extra);
+            if (off) f.app.change('enabled', false);
+            f.paused = mode !== 'normal';
+            await f.remove({ server: true });
+            assert.deepEqual(f.deleted, [url]);
+            assert.equal(media(f.disk[0].extra).includes(url), f.paused);
+            const pending = copy(f.dismissals);
+            const warnings = [...f.warnings];
+            f.paused = f.dropAck = false;
+            if (mode === 'retry') {
+                if (off) f.app.change('enabled', true);
+                await settle();
+                for (let i = 0; i < 5 && f.timers.size && f.storage.size; i++) await f.advance();
+                assert.deepEqual(media(f.disk[0].extra), []);
+            }
+            if (mode !== 'same') f.storage = new Map();
+            f.reloadDisabled = off;
+            await f.reload();
+            if (off) { f.app.change('enabled', true); await settle(); }
+            assert.deepEqual({ stale: media(f.message.extra).includes(url), wrongSelection: await requestedComic(f) },
+                { stale: false, wrongSelection: null });
+            for (const extra of [f.message.extra, f.disk[0].extra, ...(noSwipe ? [] : [active(f.message), active(f.disk[0])])]) {
+                assert.deepEqual(media(extra), []);
+                assert.deepEqual(extra.storyDirector.dismissedUrls, [url]);
+                assert.equal(extra.storyDirector.comicId, undefined);
+            }
+            if (mode !== 'normal') {
+                assert.deepEqual(pending, [{
+                    binding: { chatId, characterAvatar: 'bot.png', messageUid: 'fixture-uid', swipeId: noSwipe ? 0 : 1 },
+                    url, jobIds: ['sdj-1'], comicId: 'sdc-1',
+                }]);
+                assert.equal(warnings.length, 1);
+                assert.match(warnings[0], /删除.*保存/);
+                assert.equal(f.dismissalAcks.length, 1);
+            } else assert.deepEqual(warnings, []);
+            assert.deepEqual(f.acks, ['sdj-1']);
+            assert.deepEqual(f.dismissals, []);
+            assert.equal(f.storage.size, 0);
+        });
+    }
+}
+
+async function gallery(order, legacy) {
+    const f = fixture({ single: true });
+    const target = binding.createBinding(f.ctx, 0);
+    for (const i of order) {
+        const comicId = 'sdc-' + i;
+        const stripUrl = '/user/images/story-director/' + comicId + '/panel-1.png';
+        binding.attachResult(f.ctx, { kind: 'comic', state: 'completed', jobId: 'sdj-' + i,
+            binding: target, startedAt: i, result: { comicId, stripUrl, layout: 'single' } });
+    }
+    if (legacy) delete f.message.extra.storyDirector.comics;
+    f.app.syncMesToSwipe(0);
+    await f.ctx.saveChat();
+    await f.reload();
+    await f.remove({ index: order.length - 1, server: true });
+    await f.reload();
+    return f;
+}
+
+for (const order of [[1, 2], [2, 1, 3], [1, 2, 3]]) for (const legacy of [false, true]) {
+    test(`R3. order=${order} legacy=${legacy}`, async () => {
+        const f = await gallery(order, legacy);
+        const expected = order.length === 2 ? 'sdc-1' : legacy ? null : 'sdc-2';
+        assert.equal(await requestedComic(f), expected);
+        assert.equal(f.tools, true);
+        assert.equal(f.message.extra.storyDirector.comicId, expected ?? undefined);
+        if (!expected) {
+            assert.equal(f.picker.open, true);
+            assert.deepEqual(f.picker.comics.map(c => c.comicId).sort(), ['sdc-1', 'sdc-2']);
+            f.picker.choose(f.picker.comics.find(c => c.comicId === 'sdc-2'));
+            await settle();
+            assert.deepEqual(f.selected, ['sdc-2']);
+            assert.equal(active(f.message).storyDirector.comicId, 'sdc-2');
+        }
+    });
+}
+
+for (const swipes of [false, true]) for (const hasUrls of [false, true]) {
+    test(`R3. last swipes=${swipes} hasUrls=${hasUrls}`, async () => {
+        const f = fixture({ single: true });
+        if (!swipes) removeSwipes(f.message);
+        for (let n = 0; n < 3; n++) await f.generate();
+        const info = f.message.extra.storyDirector;
+        delete info.comics;
+        if (!hasUrls) delete info.attachedUrls;
+        f.app.syncMesToSwipe(0);
+        await f.ctx.saveChat();
+        await f.reload();
+        await f.remove({ index: 2, server: true });
+        await f.reload();
+        assert.equal(f.message.extra.storyDirector.comicId, undefined);
+        await f.remove({ index: 1, server: true });
+        await f.reload();
+        assert.equal(media(f.message.extra).length, 1);
+        assert.equal(await requestedComic(f), 'sdc-1');
+        assert.equal(f.tools, true);
+        for (const extra of [f.disk[0].extra, ...(swipes ? [active(f.disk[0])] : [])]) {
+            assert.equal(extra.storyDirector.comicId, 'sdc-1');
+            assert.equal(extra.storyDirector.stripUrl, media(extra)[0]);
+            assert.equal(extra.storyDirector.layout, 'single');
+        }
+    });
+}
+
+test('Both rendering and direct studio entry recover a unique undismissed main image from a blank selection', async () => {
+    for (const render of [false, true]) {
+        const f = fixture();
+        binding.createBinding(f.ctx, 0);
+        const extra = f.message.extra;
+        const strip = '/user/images/story-director/sdc-survivor/strip.png';
+        const gone = '/user/images/story-director/sdc-gone/panel-1.png';
+        Object.assign(extra.storyDirector, { comicId: null, dismissedUrls: [gone] });
+        extra.media = [gone, strip, strip, '/user/images/story-director/sdc-detail/panel-2.png',
+            '/user/files/story-director/sdv-clip.mp4'].map(url => ({ url }));
+        if (render) {
+            f.app.renderRows();
+            assert.equal(f.tools, true);
+            assert.equal(extra.storyDirector.comicId, 'sdc-survivor');
+        }
+        assert.equal(await requestedComic(f), 'sdc-survivor');
+        assert.equal(extra.storyDirector.layout, '3panel');
+        assert.equal(active(f.message).storyDirector.stripUrl, strip);
+    }
+});
+
+test('An already ambiguous gallery without history can lose a second image while saving is paused', async () => {
+    const f = fixture();
+    removeSwipes(f.message);
+    binding.createBinding(f.ctx, 0);
+    const first = '/user/images/story-director/sdc-1/panel-1.png';
+    const second = '/user/images/story-director/sdc-2/strip.png';
+    f.message.extra.media = [{ url: first }, { url: second }];
+    await f.ctx.saveChat();
+    await f.reload();
+    assert.equal(f.message.extra.storyDirector.comicId, undefined);
+    f.paused = true;
+    await f.remove({ index: 1, server: true });
+    assert.equal(f.dismissals[0].url, second);
+    f.fresh();
+    f.paused = false;
+    await f.emit('APP_READY');
+    assert.deepEqual(media(f.disk[0].extra), [first]);
+    assert.equal(await requestedComic(f), 'sdc-1');
+    assert.deepEqual(f.dismissals, []);
+});
+
+test('A picker cannot fetch a removed image or select a comic on another swipe', async () => {
+    for (const swipe of [true, false]) {
+        const f = await gallery([2, 1, 3], true);
+        assert.equal(await requestedComic(f), null);
+        const choice = f.picker.comics[0];
+        if (swipe) f.select(0);
+        else f.message.extra.media.shift();
+        const before = copy(f.message);
+        f.picker.choose(choice);
+        await settle();
+        assert.deepEqual(f.message, before);
+        assert.deepEqual(f.selected, []);
+    }
 });

@@ -202,6 +202,30 @@ export function showIssue(error, retry) {
     return dialog;
 }
 
+export function openComicPicker(comics, choose) {
+    const dialog = modal('选择漫画');
+    const grid = el('div', 'sdr-panels sdr-comic-picker');
+    for (const [index, comic] of comics.entries()) {
+        const tile = el('div', 'sdr-tile');
+        const pick = button('', () => {
+            if (!dialog.open) return;
+            dialog.close();
+            choose(comic);
+        }, 'sdr-pick');
+        const image = el('img');
+        image.alt = '';
+        image.loading = 'lazy';
+        image.src = assetUrl(comic.stripUrl);
+        const label = '作品 ' + (index + 1) + ' · ' + (comic.layout === 'single' ? '单图' : '三格条漫');
+        pick.append(image, el('span', 'sdr-description', label));
+        tile.append(pick);
+        grid.append(tile);
+    }
+    dialog.append(el('p', 'sdr-note', '旧记录缺少生成时间。请选择要制作视频或重画的作品。'), grid);
+    dialog.showModal();
+    return dialog;
+}
+
 export function decorate(row, show, busy, open, repaint, layout = '3panel') {
     row.querySelector('.sd_message_gen')?.classList.toggle('sdr-busy', busy);
     if (!show) {
@@ -210,14 +234,14 @@ export function decorate(row, show, busy, open, repaint, layout = '3panel') {
         return;
     }
     const single = layout === 'single';
-    const title = single ? '生成视频' : '选格生视频';
+    const title = layout === 'pick' ? '选图生视频' : single ? '生成视频' : '选格生视频';
     const existing = row.querySelector('.sdr-tools');
     if (existing?.dataset.layout !== layout) {
         existing?.remove();
         const tools = el('div', 'sdr sdr-row sdr-tools');
         tools.dataset.layout = layout;
         tools.append(button('🎬 ' + title, open, 'sdr-primary'), button('↻ 换档重画', () => repaint(null)));
-        if (!single) tools.append(button('↻ 只重抽第3格', () => repaint(3)));
+        if (layout === '3panel') tools.append(button('↻ 只重抽第3格', () => repaint(3)));
         row.querySelector('.mes_media_wrapper')?.after(tools);
     }
     let icon = row.querySelector('.sdr-camera');

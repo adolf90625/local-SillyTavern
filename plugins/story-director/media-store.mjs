@@ -5,7 +5,7 @@ import { mkdir, readFile, writeFile, rename, stat } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { crc32 } from 'node:zlib';
-import { comicFormat, presetFor, RequestError, validId } from './contract.mjs';
+import { comicFormat, presetFor, RequestError, validateDismissal, validId } from './contract.mjs';
 
 const pngSignature = Buffer.from('89504e470d0a1a0a', 'hex');
 // Static images and video inputs share the same pixel and color allowlist.
@@ -192,6 +192,53 @@ export class MediaStore {
         const comic = this.load(this.manifests, checked(id, 'c'));
         return { ...comic, ...comicFormat(comic.layout) };
     }
+
+    // Only the dismissal routes read this file. Preserve unreadable data and
+    // salvage valid records without ever returning unchecked fields.
+    dismissals() {
+        const file = path.join(this.base, 'dismissals.json');
+        let raw;
+        try { raw = readFileSync(file, 'utf8'); }
+        catch (error) {
+            if (error.code === 'ENOENT') return [];
+            throw error;
+        }
+        let records;
+        try { records = JSON.parse(raw); }
+        catch { /* Quarantine below. */ }
+        const valid = Array.isArray(records) ? records.filter(record => {
+            try { return Boolean(validateDismissal(record)); }
+            catch (error) {
+                if (error instanceof RequestError) return false;
+                throw error;
+            }
+        }) : [];
+        if (!Array.isArray(records) || valid.length !== records.length) {
+            writeFileSync(path.join(this.base, 'dismissals-' + randomUUID() + '.corrupt'), raw, { flag: 'wx', mode: 0o600 });
+            this.save(this.base, 'dismissals', valid);
+        }
+        return valid;
+    }
+
+    updateDismissal(body, ack = false) {
+        const entry = validateDismissal(body);
+        const records = this.dismissals();
+        const index = records.findIndex(({ binding, url }) => url === entry.url &&
+            ['chatId', 'groupId', 'characterAvatar', 'messageUid', 'swipeId'].every(key => binding[key] === entry.binding[key]));
+        if (ack) {
+            if (index < 0) return { ok: true };
+            records.splice(index, 1);
+        } else if (index < 0) records.push(entry);
+        else {
+            const old = records[index];
+            const merged = { ...old, ...entry };
+            if (old.jobIds && entry.jobIds) merged.jobIds = [...new Set([...old.jobIds, ...entry.jobIds])].slice(-512);
+            records[index] = merged;
+        }
+        this.save(this.base, 'dismissals', records);
+        return { ok: true };
+    }
+
     job(id) {
         checked(id, 'j');
         let job;

@@ -83,6 +83,38 @@ function string(value, limit) {
     check(typeof value === 'string' && value.length <= limit);
 }
 
+function fileId(value) {
+    string(value, 1024);
+    check(value.trim() && !/[\\/\x00-\x1f\x7f]/.test(value) && value !== '.' && value !== '..');
+    return value;
+}
+
+export function dismissalChat(query) {
+    // The host's query parser may return an object with a null prototype.
+    fields({ ...query }, ['chatId']);
+    return fileId(query?.chatId);
+}
+
+// Deletions have no message text, card, display name or mutable row number.
+export function validateDismissal(body) {
+    fields(body, ['binding', 'url', 'jobIds', 'comicId']);
+    const { binding, url, jobIds, comicId } = body;
+    fields(binding, ['chatId', 'characterAvatar', 'messageUid', 'swipeId', 'groupId']);
+    fileId(binding.chatId);
+    fileId(binding.characterAvatar);
+    if (Object.hasOwn(binding, 'groupId')) fileId(binding.groupId);
+    check(typeof binding.messageUid === 'string' && /^[\w-]{1,128}$/.test(binding.messageUid));
+    check(Number.isSafeInteger(binding.swipeId) && binding.swipeId >= 0);
+    string(url, 160);
+    const image = /^\/user\/images\/story-director\/(sdc-[\w-]{1,80})\/(?:strip|panel-[123])\.png$/.exec(url);
+    check(image || /^\/user\/files\/story-director\/sdv-[\w-]{1,80}\.mp4$/.test(url));
+    if (Object.hasOwn(body, 'comicId')) check(validId(comicId, 'c') && (!image || image[1] === comicId));
+    if (Object.hasOwn(body, 'jobIds')) {
+        check(Array.isArray(jobIds) && jobIds.length <= 512 && jobIds.every(id => validId(id, 'j')));
+    }
+    return body;
+}
+
 export function requireEnglish(value) {
     if (typeof value !== 'string' || !/^[\x20-\x7e\r\n\t]+$/.test(value) || !/[a-z]/i.test(value)) {
         throw new RequestError(400, 'english_required');

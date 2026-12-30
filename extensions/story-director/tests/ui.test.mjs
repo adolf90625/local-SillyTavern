@@ -310,6 +310,9 @@ async function extension(t, caps = fallbackCapabilities, extensionSettings = {})
     });
     t.mock.method(api, 'health', async () => ready);
     t.mock.method(api, 'pending', async () => ({ jobs: [] }));
+    t.mock.method(api, 'dismissals', async () => ({ dismissals: [] }));
+    t.mock.method(api, 'dismiss', async () => ({ ok: true }));
+    t.mock.method(api, 'ackDismissal', async () => ({ ok: true }));
     t.mock.method(api, 'savedChat', async () => structuredClone(ctx.chat));
     const hook = registerHooks({ resolve(specifier, context, next) {
         if (specifier === '../../../constants.js') return {
@@ -519,8 +522,43 @@ test('real entry point converts an old strip row to single, rerolls after toolba
     assert.equal(doc.querySelector('dialog'), null);
     delete record.layout;
     events.emit('MESSAGE_SWIPED');
+    await flush();
     assert.equal(tools().length, 3);
     assert.equal(doc.querySelector('.sdr-camera').title, '选格生视频');
+});
+
+test('legacy picker previews only surviving comics and waits for a click before requesting a manifest', async t => {
+    const { doc, ctx, events } = await extension(t);
+    const message = ctx.chat[0];
+    const info = message.extra.storyDirector;
+    const dismissed = '/user/images/story-director/sdc-removed/strip.png';
+    info.dismissedUrls = [dismissed];
+    const strip = '/user/images/story-director/sdc-strip/strip.png';
+    message.extra.media = [strip, portrait.stripUrl, dismissed, strip, '/unrelated.png',
+        '/user/images/story-director/sdc-strip/panel-2.png', '/user/files/story-director/sdv-clip.mp4'].map(url => ({ url }));
+    doc.querySelector('#chat').insertAdjacentHTML('beforeend',
+        '<div class="mes" mesid="0"><div class="extraMesButtons"></div><div class="mes_media_wrapper"></div></div>');
+    const fetchComic = t.mock.method(api, 'comic', async () => portrait);
+    events.emit('MESSAGE_UPDATED', 0);
+    assert.deepEqual(doc.querySelectorAll('.sdr-tools button').map(b => b.textContent), ['🎬 选图生视频', '↻ 换档重画']);
+    doc.querySelector('.sdr-camera').click();
+    const dialog = doc.querySelector('dialog');
+    assert.equal(dialog.open, true);
+    assert.equal(dialog.getAttribute('aria-label'), '选择漫画');
+    assert.deepEqual(dialog.querySelectorAll('.sdr-comic-picker img').map(img => img.src), [strip, portrait.stripUrl]);
+    dialog.escape();
+    assert.equal(doc.querySelector('dialog'), null);
+    doc.querySelector('.sdr-tools button').click();
+    assert.equal(fetchComic.mock.callCount(), 0);
+    assert.equal(info.comicId, undefined);
+    doc.querySelectorAll('.sdr-comic-picker button')[1].click();
+    await flush();
+    assert.equal(fetchComic.mock.callCount(), 1);
+    assert.equal(fetchComic.mock.calls[0].arguments[0], portrait.comicId);
+    assert.equal(info.comicId, portrait.comicId);
+    assert.equal(info.layout, 'single');
+    assert.equal(doc.querySelector('.sdr-comic-picker'), null);
+    assert.equal(doc.querySelector('dialog').getAttribute('aria-label'), '🎬 生成竖屏视频');
 });
 
 test('offline capabilities retain static defaults, recovery is scoped and ack retries do not repeat dialogs', async t => {

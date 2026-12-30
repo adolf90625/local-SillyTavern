@@ -1,4 +1,4 @@
-import { capabilities, RequestError } from './contract.mjs';
+import { capabilities, dismissalChat, RequestError } from './contract.mjs';
 import { MediaStore } from './media-store.mjs';
 import { Jobs } from './jobs.mjs';
 
@@ -25,8 +25,9 @@ export async function init(router, dependencies) {
                 const dirs = req.user?.directories;
                 if (!dirs?.root || !dirs.userImages || !dirs.files) throw new RequestError(401, 'unauthorized');
                 const store = new MediaStore(dirs);
-                if (method === 'post' && status !== 202 && Object.keys(req.body ?? {}).length) throw new RequestError();
-                const independent = path === '/capabilities' || path === '/comics/:comicId';
+                const dismissal = path === '/dismissals' || path === '/dismissals/ack';
+                if (method === 'post' && !dismissal && status !== 202 && Object.keys(req.body ?? {}).length) throw new RequestError();
+                const independent = dismissal || path === '/capabilities' || path === '/comics/:comicId';
                 const scan = path === '/health' || path === '/jobs' || status === 202 || path === '/gpu/release';
                 const records = independent ? undefined : jobs.recover(store, scan);
                 const value = await handler(store, req, records);
@@ -43,6 +44,12 @@ export async function init(router, dependencies) {
 
     route('get', '/health', (store, req) => jobs.status(store, req.query?.kind === 'video' ? 'video' : 'comic'));
     route('get', '/capabilities', () => capabilities);
+    route('get', '/dismissals', (store, req) => {
+        const chatId = dismissalChat(req.query);
+        return { dismissals: store.dismissals().filter(item => item.binding.chatId === chatId) };
+    });
+    route('post', '/dismissals', (store, req) => store.updateDismissal(req.body));
+    route('post', '/dismissals/ack', (store, req) => store.updateDismissal(req.body, true));
     for (const kind of ['comic', 'video']) {
         route('post', '/jobs/' + kind, (store, req) => jobs.start(store, kind, req.body), 202);
     }

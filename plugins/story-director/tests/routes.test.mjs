@@ -192,7 +192,11 @@ async function setup(t) {
             const directories = { root: base, userImages: path.join(base, 'images'), files: path.join(base, 'files') };
             const req = { method, url, body, query, user: who ? { directories } : null, headers: {} };
             const res = {
-                set() { return this; }, status(status) { this.code = status; return this; },
+                set(name, value) {
+                    if (name === 'Cache-Control') env.cacheControl = value;
+                    return this;
+                },
+                status(status) { this.code = status; return this; },
                 json(data) { resolve({ code: this.code, data: structuredClone(data) }); },
             };
             router.handle(req, res, err => reject(err || new Error('route missing ' + url)));
@@ -219,6 +223,90 @@ async function setup(t) {
     };
     return env;
 }
+
+const dismissal = {
+    binding: { chatId: 'chat', characterAvatar: 'avatar.png', messageUid: 'mid', swipeId: 0 },
+    url: '/user/images/story-director/sdc-1/panel-1.png', comicId: 'sdc-1', jobIds: ['sdj-1'],
+};
+
+test('dismissals survive restart, isolate users and chats, and ACK only the original target', async t => {
+    const env = await setup(t);
+    const list = async (user = 'one', chatId = 'chat') => (await env.get('/dismissals', user, { chatId })).data.dismissals;
+    const movie = { binding: dismissal.binding, url: '/user/files/story-director/sdv-1.mp4' };
+    const group = { ...dismissal, binding: { ...dismissal.binding, groupId: 'team' } };
+    const other = { ...dismissal, binding: { ...dismissal.binding, chatId: 'other' } };
+    for (const entry of [dismissal, movie, group, other, dismissal]) {
+        env.cacheControl = undefined;
+        assert.deepEqual(await env.post('/dismissals', entry, 'one'), { code: 200, data: { ok: true } });
+        assert.equal(env.cacheControl, 'no-store');
+    }
+    await env.restart();
+    env.cacheControl = undefined;
+    assert.deepEqual(await list(), [dismissal, movie, group]);
+    assert.equal(env.cacheControl, 'no-store');
+    assert.deepEqual(await list('one', 'other'), [other]);
+    assert.deepEqual(await list('two'), []);
+    await env.post('/dismissals/ack', dismissal, 'two');
+    for (const change of [{ swipeId: 1 }, { characterAvatar: 'b.png' }, { messageUid: 'other' }]) {
+        await env.post('/dismissals/ack', { ...dismissal, binding: { ...dismissal.binding, ...change } }, 'one');
+    }
+    assert.deepEqual(await list(), [dismissal, movie, group]);
+    for (let n = 0; n < 2; n++) {
+        env.cacheControl = undefined;
+        assert.deepEqual(await env.post('/dismissals/ack', { binding: dismissal.binding, url: dismissal.url }, 'one'),
+            { code: 200, data: { ok: true } });
+        assert.equal(env.cacheControl, 'no-store');
+    }
+    assert.deepEqual(await list(), [movie, group]);
+    assert.deepEqual(await list('one', 'other'), [other]);
+    assert.deepEqual(await readdir(path.join(env.root, 'one', 'story-director')), ['dismissals.json']);
+    assert.equal((await env.get('/dismissals', '', { chatId: 'chat' })).code, 401);
+    for (const url of ['/dismissals', '/dismissals/ack']) assert.equal((await env.post(url, dismissal, '')).code, 401);
+    assert.deepEqual(env.calls, []);
+});
+
+test('dismissal routes reject prose, paths, malformed IDs, bindings, and unscoped queries', async t => {
+    const env = await setup(t);
+    for (const query of [{}, { chatId: ' ' }, { chatId: ['chat'] }, { chatId: 'chat', text: 'extra' },
+        { chatId: 'a\nb' }, { chatId: '../x' }, { chatId: 'a'.repeat(1025) }]) {
+        assert.equal((await env.get('/dismissals', 'one', query)).code, 400);
+    }
+    const badUrls = ['https://invalid.example/strip.png', '/user/images/story-director/sdc-1/../strip.png',
+        '/user/images/story-director/sdc-1/panel-4.png', dismissal.url + '?a=1', dismissal.url + '#tag',
+        '/user/images/story-director/bad/strip.png', '/user/files/story-director/sdv-1.png',
+        '/user/files/story-director/clip.mp4', '/user/files/story-director/sdv-1%2fclip.mp4'];
+    const badBindings = [{ chatId: '' }, { chatId: 0 }, { groupId: null }, { characterAvatar: '../x' },
+        { messageUid: '' }, { messageUid: 'some words' }, { swipeId: -1 }, { swipeId: 0.5 },
+        { swipeId: '0' }, { messageIndex: 1 }, { characterName: 'text' }, { text: 'extra' }];
+    for (const change of [{ storyText: 'extra' }, { binding: null }, { comicId: 'sdc-2' }, { comicId: null },
+        { jobIds: 'sdj-1' }, { jobIds: ['text'] }, { jobIds: Array(513).fill('sdj-1') },
+        ...badUrls.map(url => ({ url })), ...badBindings.map(b => ({ binding: { ...dismissal.binding, ...b } }))]) {
+        for (const route of ['/dismissals', '/dismissals/ack']) {
+            assert.deepEqual(await env.post(route, { ...dismissal, ...change }, 'one'), { code: 400, data: { error: 'invalid_request' } });
+        }
+    }
+    assert.deepEqual(await readdir(env.root), []);
+});
+
+test('corrupt dismissal data stays isolated from health, capabilities, jobs and valid rows', async t => {
+    const env = await setup(t);
+    const root = path.join(env.root, 'one', 'story-director');
+    const file = path.join(root, 'dismissals.json');
+    await env.post('/dismissals', dismissal, 'one');
+    for (const raw of ['{', '{}', JSON.stringify([{ ...dismissal, text: 'extra' }, dismissal])]) {
+        await writeFile(file, raw);
+        await env.restart();
+        assert.equal((await env.get('/health', 'one')).data.readyForArt, true);
+        assert.equal((await env.get('/capabilities', 'one')).code, 200);
+        assert.deepEqual((await env.get('/jobs', 'one')).data.jobs, []);
+        assert.equal(await readFile(file, 'utf8'), raw);
+        const valid = raw.startsWith('[') ? [dismissal] : [];
+        assert.deepEqual((await env.get('/dismissals', 'one', { chatId: 'chat' })).data, { dismissals: valid });
+        assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), valid);
+        assert.equal((await env.post('/dismissals', dismissal, 'one')).code, 200);
+    }
+    assert.equal((await readdir(root)).filter(name => name.endsWith('.corrupt')).length, 3);
+});
 
 test('real Express router, contract, persistence, ack and per-user isolation', async t => {
     const env = await setup(t);
