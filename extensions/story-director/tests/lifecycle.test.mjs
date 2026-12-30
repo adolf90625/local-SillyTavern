@@ -149,8 +149,8 @@ function fixture({ group = false, single = false, legacyServer = false } = {}) {
             openComicPicker: (comics, choose) => f.picker = {
                 comics, choose, open: true, addEventListener: noop, close() { this.open = false; },
             },
-            openStudio: (binding, comic) => ({ binding, comicId: comic.comicId,
-                dialog: { open: true, addEventListener: noop, close() { this.open = false; } } }),
+            openStudio: (binding, comic) => f.studio = { binding, comicId: comic.comicId, setCapabilities: noop,
+                dialog: { open: true, addEventListener: noop, close() { this.open = false; } } },
             mountControls: () => ({ setCapabilities: noop, settingsPanel: noop, setHealth: noop, refresh: noop }),
             createProgress: () => ({ update: noop, node: { remove: noop } }),
             AbortController, structuredClone, toastr: { warning: text => f.warnings.push(text), info: noop, success: noop, error: assert.fail },
@@ -549,6 +549,7 @@ test('A. A direct reroll rechecks an older gallery before fetching its comic', a
         delete extra.storyDirector.comics;
         delete extra.storyDirector.attachedUrls;
     }
+    await f.ctx.saveChat();
     f.message.extra.media.splice(1, 1);
     const requested = [];
     f.app.api.comic = async id => { requested.push(id); return binding.defaults; };
@@ -570,11 +571,15 @@ test('B. Persisted attachment history detects an older deletion without an event
     const [removed, kept] = media(f.disk[0].extra);
     f.disk[0].extra.media.shift();
     delete f.disk[0].extra.storyDirector.comics;
+    const before = copy(f.disk);
+    const writes = f.writes.length;
     f.dropAck = false;
     await f.reload();
     assert.equal(f.renders, 2);
     assert.deepEqual(f.acks, ['sdj-1', 'sdj-2']);
-    assert.deepEqual(f.disk[0].extra.storyDirector.dismissedUrls, [removed]);
+    assert.deepEqual(f.message.extra.storyDirector.dismissedUrls, [removed]);
+    assert.equal(f.writes.length, writes);
+    assert.deepEqual(f.disk, before);
     assert.deepEqual(media(f.disk[0].extra), [kept]);
     assert.equal(f.disk[0].extra.storyDirector.comicId, 'sdc-2');
 });
@@ -643,14 +648,20 @@ test('C. A deleted result stays dismissed even when neither attachment nor delet
     f.skipSave = 2;
     await f.generate();
     const [url] = media(f.message.extra);
+    const before = copy(f.disk);
+    const writes = f.writes.length;
     f.paused = true;
     await f.remove({ server: true });
     assert.equal(f.disk[0].extra.storyDirector.jobIds, undefined);
+    assert.deepEqual(active(f.message).storyDirector.dismissedUrls, [url]);
+    assert.equal(f.dismissalAcks.length, 1);
+    assert.equal(f.storage.size, 0);
     f.paused = false;
     await f.reload();
     assert.equal(f.renders, 1);
     assert.deepEqual(f.acks, ['sdj-1']);
-    assert.deepEqual(active(f.disk[0]).storyDirector.dismissedUrls, [url]);
+    assert.equal(f.writes.length, writes);
+    assert.deepEqual(f.disk, before);
     assert.deepEqual(media(f.disk[0].extra), []);
 });
 
@@ -1184,6 +1195,7 @@ test('Both rendering and direct studio entry recover a unique undismissed main i
         Object.assign(extra.storyDirector, { comicId: null, dismissedUrls: [gone] });
         extra.media = [gone, strip, strip, '/user/images/story-director/sdc-detail/panel-2.png',
             '/user/files/story-director/sdv-clip.mp4'].map(url => ({ url }));
+        await f.ctx.saveChat();
         if (render) {
             f.app.renderRows();
             assert.equal(f.tools, true);
@@ -1229,4 +1241,463 @@ test('A picker cannot fetch a removed image or select a comic on another swipe',
         assert.deepEqual(f.message, before);
         assert.deepEqual(f.selected, []);
     }
+});
+
+// Two independent pages share only the persisted chat and server dismissals.
+async function twoWindowsR4() {
+    const a = fixture({ single: true });
+    await a.generate();
+    await settle();
+    const b = fixture({ single: true });
+    for (const field of ['disk', 'dismissals']) {
+        Object.defineProperty(b, field, {
+            get: () => a[field],
+            set: value => { a[field] = value; },
+            configurable: true,
+        });
+    }
+    await b.reload();
+    await settle();
+    assert.notEqual(a.storage, b.storage);
+    assert.notEqual(a.ctx.chat, b.ctx.chat);
+    assert.equal(media(b.message.extra).length, 1);
+    return { a, b };
+}
+
+async function reviseR4(f, edit) {
+    if (edit) {
+        f.message.mes = 'R4-new';
+        f.message.swipes[f.message.swipe_id] = 'R4-new';
+    } else f.ctx.chat.push({ is_user: true, mes: 'R4-new', extra: {} });
+    await f.ctx.saveChat();
+    await settle();
+    assert.equal(f.disk.at(-1).mes, 'R4-new');
+}
+
+for (const edit of [false, true]) {
+    for (const mode of ['fresh', 'no-delete', 'online', 'swiped', 'retry', 'late-ack']) {
+        test('R4 preserve newer save ' + mode + ' edit=' + edit, async () => {
+            const { a, b } = await twoWindowsR4();
+            const [url] = media(b.message.extra);
+            let release;
+            if (mode === 'retry') {
+                a.paused = true;
+                await a.remove({ server: true });
+                await settle();
+                await reviseR4(b, edit);
+            } else {
+                await reviseR4(a, edit);
+                if (mode === 'late-ack') {
+                    const ack = a.app.api.ackDismissal;
+                    a.app.api.ackDismissal = async (...args) => {
+                        await new Promise(resolve => { release = resolve; });
+                        return ack(...args);
+                    };
+                }
+                if (mode !== 'no-delete') {
+                    a.paused = mode !== 'late-ack';
+                    await a.remove({ server: true });
+                    await settle();
+                }
+            }
+            const lastBefore = a.disk.at(-1).mes;
+            assert.equal(lastBefore, 'R4-new');
+            if (mode !== 'no-delete') assert.equal(a.dismissals.length, 1);
+            if (mode === 'fresh') await b.reload();
+            else if (mode === 'retry') {
+                a.paused = false;
+                await a.advance();
+            } else if (mode === 'swiped') await b.emit('MESSAGE_SWIPED', 0);
+            else await b.online();
+            await settle();
+            release?.();
+            await settle();
+            assert.equal(a.disk.at(-1).mes, lastBefore, 'a newer save was overwritten');
+            const clean = mode === 'fresh' || mode === 'late-ack';
+            assert.deepEqual(media(a.disk[0].extra), clean ? [] : [url]);
+            assert.deepEqual(media(active(a.disk[0])), clean ? [] : [url]);
+            assert.equal(a.dismissals.length, clean || mode === 'no-delete' ? 0 : 1);
+            if (clean) {
+                assertHiddenR4(b, url);
+                assert.equal(b.writes.length, mode === 'fresh' ? 1 : 0);
+                assert.equal(b.dismissalAcks.length, 1);
+                assert.equal(b.storage.size, 0);
+            }
+        });
+    }
+}
+
+test('R4 wait on a failed dismissal read before choosing an image', async () => {
+    const { a, b } = await twoWindowsR4();
+    a.paused = true;
+    await a.remove({ server: true });
+    await settle();
+    assert.equal(a.dismissals.length, 1);
+    b.app.api.dismissals = async () => { throw new ApiError('temporary', undefined, 503); };
+    await b.online();
+    await settle();
+    let requested;
+    b.app.api.comic = async comicId => { requested = comicId; return { comicId }; };
+    await b.app.choosePanel(row);
+    await settle();
+    assert.equal(requested, undefined, 'unverified deleted image was requested');
+});
+
+function assertHiddenR4(f, url) {
+    for (const extra of [f.message.extra, active(f.message)]) {
+        assert.ok(!media(extra).includes(url));
+        assert.ok(extra.storyDirector.dismissedUrls.includes(url));
+        assert.notEqual(extra.storyDirector.stripUrl, url);
+    }
+}
+
+for (const edit of [false, true]) {
+    test('R4 conflict then reload edit=' + edit, async () => {
+        const { a, b } = await twoWindowsR4();
+        const [url] = media(b.message.extra);
+        await reviseR4(a, edit);
+        a.paused = true;
+        await a.remove({ server: true });
+        const before = copy(a.disk);
+        await b.online();
+        await b.online();
+        assert.equal(b.writes.length, 0);
+        assert.deepEqual(a.disk, before);
+        assertHiddenR4(b, url);
+        assert.equal(b.tools, false);
+        assert.equal(b.warnings.length, 1);
+        assert.match(b.warnings[0], /刷新/);
+        assert.equal(b.timers.size, 0);
+        assert.equal(b.dismissalAcks.length, 0);
+        assert.equal(a.dismissals.length, 1);
+        assert.ok(b.storage.size);
+        await b.reload();
+        assert.equal(b.writes.length, 1);
+        assert.equal(a.disk.at(-1).mes, 'R4-new');
+        assert.deepEqual(media(a.disk[0].extra), []);
+        assert.deepEqual(media(active(a.disk[0])), []);
+        assertHiddenR4(b, url);
+        assert.equal(b.dismissalAcks.length, 1);
+        assert.equal(a.dismissals.length, 0);
+        assert.equal(b.storage.size, 0);
+    });
+}
+
+for (const [field, revise] of [
+    ['media', m => m.extra.media.push(unrelated)],
+    ['active swipe media', m => active(m).media.push(unrelated)],
+    ['active swipe metadata', m => { active(m).storyDirector.note = 'kept'; }],
+    ['sibling swipe', m => { m.swipe_info[0].extra.other++; }],
+    ['swipes', m => { m.swipes[0] = 'R4-new'; }],
+    ['swipe_id', m => { m.swipe_id = 0; }],
+    ['send_date', m => { m.send_date = 123; }],
+    ['name', m => { m.name = 'Guide'; }],
+    ['is_user', m => { m.is_user = true; }],
+    ['extra', m => { m.extra.unrelated = 'R4-new'; }],
+    ['storyDirector', m => { m.extra.storyDirector.lastStartedAt++; }],
+    ['another message', (_, other) => { other.extra.note = 'R4-new'; }],
+]) {
+    test('R4 preserve ' + field + ' on conflict', async () => {
+        const { a, b } = await twoWindowsR4();
+        await reviseR4(a, false);
+        await b.reload();
+        const [url] = media(b.message.extra);
+        a.paused = true;
+        await a.remove({ server: true });
+        revise(...a.disk);
+        const before = copy(a.disk);
+        await b.online();
+        assert.equal(b.writes.length, 0);
+        assert.deepEqual(a.disk, before);
+        assert.equal(a.dismissals.length, 1);
+        assert.equal(b.dismissalAcks.length, 0);
+        assertHiddenR4(b, url);
+        assert.equal(b.timers.size, 0);
+        assert.match(b.warnings[0], /刷新/);
+    });
+}
+
+test('R4 preserve another device’s new comic and unrelated media through reload', async () => {
+    const { a, b } = await twoWindowsR4();
+    a.message.extra.media.push(unrelated);
+    await a.generate();
+    const [gone, , kept] = media(a.message.extra);
+    const before = copy(a.disk);
+    a.paused = true;
+    await a.remove({ server: true });
+    await b.online();
+    assert.deepEqual(a.disk, before);
+    assert.equal(b.writes.length, 0);
+    assert.equal(a.dismissals.length, 1);
+    assertHiddenR4(b, gone);
+    await b.reload();
+    for (const extra of [a.disk[0].extra, active(a.disk[0])]) {
+        assert.deepEqual(media(extra), [unrelated.url, kept]);
+        assert.equal(extra.storyDirector.comicId, 'sdc-2');
+    }
+    assert.equal(a.dismissals.length, 0);
+    assert.equal(b.storage.size, 0);
+});
+
+test('R4 retry checks disk before saving and stops on conflict', async () => {
+    const { a, b } = await twoWindowsR4();
+    a.paused = true;
+    await a.remove({ server: true });
+    await reviseR4(b, false);
+    const before = copy(a.disk);
+    const writes = a.writes.length;
+    a.paused = false;
+    await a.advance();
+    assert.equal(a.writes.length, writes);
+    assert.deepEqual(a.disk, before);
+    assert.equal(a.dismissals.length, 1);
+    assert.equal(a.timers.size, 0);
+    assert.match(a.warnings.at(-1), /刷新/);
+});
+
+test('R4 clean disk without dismissal metadata needs only ACK', async () => {
+    const { a, b } = await twoWindowsR4();
+    const [url] = media(a.message.extra);
+    a.paused = true;
+    await a.remove({ server: true });
+    for (const extra of [a.disk[0].extra, active(a.disk[0])]) extra.media = [];
+    const before = copy(a.disk);
+    await b.online();
+    assert.equal(b.writes.length, 0);
+    assert.deepEqual(a.disk, before);
+    assertHiddenR4(b, url);
+    assert.equal(b.tools, false);
+    assert.equal(b.dismissalAcks.length, 1);
+    assert.equal(a.dismissals.length, 0);
+    assert.equal(b.storage.size, 0);
+    assert.equal(b.timers.size, 0);
+});
+
+test('R4 a failed disk read cannot authorize a replay', async () => {
+    const { a, b } = await twoWindowsR4();
+    a.paused = true;
+    await a.remove({ server: true });
+    const normal = b.app.api.savedChat;
+    b.app.api.savedChat = async () => { throw new ApiError('temporary', null, 503); };
+    await b.online();
+    assert.equal(b.writes.length, 0);
+    assert.equal(a.dismissals.length, 1);
+    b.app.api.savedChat = normal;
+    await b.advance();
+    assert.equal(b.writes.length, 1);
+    assert.equal(a.dismissals.length, 0);
+});
+
+test('R4 a chat change during disk read cancels the replay', async () => {
+    const { a, b } = await twoWindowsR4();
+    a.paused = true;
+    await a.remove({ server: true });
+    const before = copy(a.disk);
+    const read = Promise.withResolvers();
+    b.app.api.savedChat = () => read.promise;
+    await b.online();
+    b.ctx.chatId = 'another';
+    b.ctx.chat = [];
+    await b.emit('CHAT_CHANGED');
+    read.resolve(before);
+    await settle();
+    assert.equal(b.writes.length, 0);
+    assert.deepEqual(a.disk, before);
+    assert.equal(a.dismissals.length, 1);
+});
+
+test('R4 a chat header is separate from the saved messages', async () => {
+    const { a, b } = await twoWindowsR4();
+    a.paused = true;
+    await a.remove({ server: true });
+    b.app.api.savedChat = async () => [{ chat_metadata: {} }, ...copy(b.disk)];
+    await b.online();
+    assert.equal(b.writes.length, 1);
+    assert.deepEqual(media(b.disk[0].extra), []);
+    assert.equal(a.dismissals.length, 0);
+});
+
+for (const action of ['online', 'choosePanel', 'reroll', 'video']) {
+    test('R4 post-ACK stale source blocked on ' + action, async () => {
+        const { a, b } = await twoWindowsR4();
+        const [url] = media(b.message.extra);
+        await a.remove({ server: true });
+        assert.equal(a.dismissals.length, 0);
+        assert.equal(a.dismissalAcks.length, 1);
+        const before = copy(a.disk);
+        if (action === 'online') {
+            await b.online();
+            assertHiddenR4(b, url);
+            await b.app.choosePanel(row);
+        } else if (action === 'choosePanel') await b.app.choosePanel(row);
+        else if (action === 'reroll') b.app.paint(row, 1);
+        else await b.generate({ video: { comicId: 'sdc-1' } });
+        await settle();
+        assert.deepEqual(b.selected, []);
+        assert.equal(b.submissions.length, 0);
+        assert.ok(!b.requests.includes('submitVideo'));
+        assert.equal(b.writes.length, 0);
+        assert.deepEqual(a.disk, before);
+        assertHiddenR4(b, url);
+        assert.equal(b.tools, false);
+        assert.match(b.warnings[0], /刷新/);
+        assert.equal(b.storage.size, 0);
+        assert.equal(a.dismissals.length, 0);
+    });
+}
+
+for (const status of [404, 405, 503]) {
+    test('R4 picker, reroll and video after dismissal HTTP ' + status, async () => {
+        const f = await gallery([2, 1, 3], true);
+        await f.app.choosePanel(row);
+        const picker = f.picker;
+        assert.equal(picker.open, true);
+        const normal = f.app.api.dismissals;
+        f.app.api.dismissals = async () => { throw new ApiError('unavailable', null, status); };
+        await f.online();
+        assert.equal(picker.open, status !== 503);
+        picker.choose(picker.comics[0]);
+        await settle();
+        assert.deepEqual(f.selected, status === 503 ? [] : ['sdc-2']);
+        if (status === 503) {
+            f.app.api.dismissals = normal;
+            await f.advance();
+            await f.app.choosePanel(row);
+            assert.equal(f.picker.open, true);
+            assert.notEqual(f.picker, picker);
+        }
+
+        const { b } = await twoWindowsR4();
+        b.app.api.dismissals = async () => { throw new ApiError('unavailable', null, status); };
+        await b.online();
+        await b.generate({ video: { comicId: 'sdc-1' } });
+        b.app.paint(row, 1);
+        await settle();
+        assert.equal(b.requests.includes('submitVideo'), status !== 503);
+        assert.equal(b.requests.includes('submitComic'), status !== 503);
+        assert.equal(b.requests.includes('comic'), status !== 503);
+        if (status === 503) assert.equal(b.writes.length, 0);
+    });
+}
+
+test('R4 local retry after another tab already removed and acknowledged the image', async () => {
+    const { a, b } = await twoWindowsR4();
+    a.paused = true;
+    await a.remove({ server: true });
+    await b.online();
+    assert.equal(a.dismissals.length, 0);
+    await reviseR4(b, false);
+    const before = copy(a.disk);
+    const writes = a.writes.length;
+    a.paused = false;
+    await a.advance();
+    assert.deepEqual(a.disk, before);
+    assert.equal(a.writes.length, writes);
+    assert.equal(a.storage.size, 0);
+    assert.equal(a.timers.size, 0);
+});
+
+test('R4 job recovery cannot bypass a pending disk check or a conflict', async () => {
+    const { a, b } = await twoWindowsR4();
+    const target = binding.mediaBinding(b.ctx, b.message);
+    await reviseR4(a, true);
+    a.paused = true;
+    await a.remove({ server: true });
+    const before = copy(a.disk);
+    const read = Promise.withResolvers();
+    b.app.api.savedChat = () => read.promise;
+    b.app.api.pending = async () => ({ jobs: [{
+        jobId: 'sdj-late', state: 'completed', binding: target, kind: 'comic', startedAt: 3,
+        result: { comicId: 'sdc-late', stripUrl: '/user/images/story-director/sdc-late/strip.png' },
+    }] });
+    await b.online();
+    assert.equal(b.writes.length, 0);
+    read.resolve(copy(before));
+    await settle();
+    await b.app.recover();
+    await settle();
+    assert.equal(b.writes.length, 0);
+    assert.deepEqual(a.disk, before);
+    assert.equal(a.dismissals.length, 1);
+    assert.equal(b.timers.size, 0);
+});
+
+test('R4 stale legacy picker never shows a deleted preview', async () => {
+    const f = await gallery([2, 1, 3], true);
+    const [gone] = media(f.message.extra);
+    for (const extra of [f.disk[0].extra, active(f.disk[0])]) extra.media.shift();
+    const writes = f.writes.length;
+    await f.app.choosePanel(row);
+    assert.equal(f.picker, undefined);
+    assertHiddenR4(f, gone);
+    assert.deepEqual(f.selected, []);
+    assert.equal(f.writes.length, writes);
+    assert.equal(await requestedComic(f), 'sdc-1');
+});
+
+test('R4 HTTP 503 closes an open studio and blocks a reroll waiting for health', async () => {
+    const { b } = await twoWindowsR4();
+    await b.app.choosePanel(row);
+    assert.ok(b.studio.dialog.open);
+    const health = Promise.withResolvers();
+    b.app.api.health = async (_, kind) => kind ? health.promise : { readyForArt: true };
+    b.app.paint(row, 1);
+    await settle();
+    b.app.api.dismissals = async () => { throw new ApiError('temporary', null, 503); };
+    await b.online();
+    health.resolve({ readyForArt: true });
+    await settle();
+    assert.equal(b.studio.dialog.open, false);
+    assert.equal(b.writes.length, 0);
+    assert.deepEqual(b.selected, ['sdc-1']);
+    assert.deepEqual(b.submissions, []);
+});
+
+test('R4 HTTP 503 prevents a delayed comic response from opening the studio', async () => {
+    const { b } = await twoWindowsR4();
+    const manifest = Promise.withResolvers();
+    b.app.api.comic = () => manifest.promise;
+    const opening = b.app.choosePanel(row);
+    await settle();
+    b.app.api.dismissals = async () => { throw new ApiError('temporary', null, 503); };
+    await b.online();
+    manifest.resolve({ comicId: 'sdc-1' });
+    await opening;
+    assert.equal(b.studio, undefined);
+    assert.equal(b.writes.length, 0);
+});
+
+test('R4 a surviving comic cannot trigger writes from a conflicted page', async () => {
+    const { a, b } = await twoWindowsR4();
+    await a.generate();
+    await b.reload();
+    await reviseR4(a, false);
+    a.paused = true;
+    await a.remove({ server: true });
+    const before = copy(a.disk);
+    await b.online();
+    assert.equal(b.message.extra.storyDirector.comicId, 'sdc-2');
+    b.app.paint(row, 1);
+    await settle();
+    await b.generate({ video: { comicId: 'sdc-2' } });
+    assert.equal(b.writes.length, 0);
+    assert.deepEqual(a.disk, before);
+    assert.equal(a.dismissals.length, 1);
+    assert.equal(b.warnings.length, 1);
+    assert.equal(b.timers.size, 0);
+});
+
+test('R4 HTTP 503 recovery checks sources even after the other tab has acknowledged', async () => {
+    const { a, b } = await twoWindowsR4();
+    const [url] = media(b.message.extra);
+    await a.remove({ server: true });
+    const normal = b.app.api.dismissals;
+    b.app.api.dismissals = async () => { throw new ApiError('temporary', null, 503); };
+    await b.online();
+    b.app.api.dismissals = normal;
+    await b.advance();
+    assertHiddenR4(b, url);
+    assert.equal(b.tools, false);
+    assert.equal(b.writes.length, 0);
+    assert.equal(b.timers.size, 0);
 });

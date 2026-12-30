@@ -542,6 +542,7 @@ test('legacy picker previews only surviving comics and waits for a click before 
     events.emit('MESSAGE_UPDATED', 0);
     assert.deepEqual(doc.querySelectorAll('.sdr-tools button').map(b => b.textContent), ['🎬 选图生视频', '↻ 换档重画']);
     doc.querySelector('.sdr-camera').click();
+    await flush();
     const dialog = doc.querySelector('dialog');
     assert.equal(dialog.open, true);
     assert.equal(dialog.getAttribute('aria-label'), '选择漫画');
@@ -549,6 +550,7 @@ test('legacy picker previews only surviving comics and waits for a click before 
     dialog.escape();
     assert.equal(doc.querySelector('dialog'), null);
     doc.querySelector('.sdr-tools button').click();
+    await flush();
     assert.equal(fetchComic.mock.callCount(), 0);
     assert.equal(info.comicId, undefined);
     doc.querySelectorAll('.sdr-comic-picker button')[1].click();
@@ -711,7 +713,10 @@ test('delete all without deleting server files also clears the swipe used to cre
     assert.deepEqual(sibling, other);
     observeChat([removal]);
     await flush();
-    assert.equal(ctx.saveChat.mock.callCount(), 1);
+    // Both galleries were already empty in the saved chat.
+    assert.equal(ctx.saveChat.mock.callCount(), 0);
+    assert.equal(api.savedChat.mock.callCount(), 1);
+    assert.equal(api.ackDismissal.mock.callCount(), 1);
 });
 
 test('loading an older chat repairs the active snapshot without a pending job or a deletion event', async t => {
@@ -719,11 +724,14 @@ test('loading an older chat repairs the active snapshot without a pending job or
     const { message, snapshot, sibling } = attachedGallery(ctx);
     for (const extra of [message.extra, snapshot]) delete extra.storyDirector.attachedUrls;
     message.extra.media = [];
+    const disk = structuredClone(ctx.chat);
+    api.savedChat.mock.mockImplementation(async () => structuredClone(disk));
     events.emit('CHAT_CHANGED');
     await flush();
     assert.deepEqual(snapshot.media, []);
     assert.equal(sibling.media.length, 2);
     assert.equal(api.pending.mock.callCount(), 1);
+    assert.equal(api.ackDismissal.mock.callCount(), 0);
 });
 
 test('deleting a video while its save is being verified prevents a stale ACK and a second attachment', async t => {

@@ -195,11 +195,15 @@ function comicsOf(info) {
 // Only a strip or the main image of a single-image comic can open the studio.
 export function galleryComics(message) {
     const info = branchRecord(message);
-    if (!info || !Array.isArray(message.extra.media)) return [];
+    return info ? comicsInGallery(message.extra, info) : [];
+}
+
+function comicsInGallery(extra, info) {
+    if (!Array.isArray(extra.media)) return [];
     const history = new Map((Array.isArray(info.comics) ? info.comics : []).map(c => [c?.stripUrl, c]));
     const seen = new Set(Array.isArray(info.dismissedUrls) ? info.dismissedUrls : []);
     const comics = [];
-    for (const item of message.extra.media) {
+    for (const item of extra.media) {
         const stripUrl = item?.url;
         if (seen.has(stripUrl) || !isAssetUrl(stripUrl, false) || !/\/(?:strip|panel-1)\.png$/.test(stripUrl)) continue;
         seen.add(stripUrl);
@@ -225,11 +229,12 @@ function preferredComic(info, comics) {
 }
 
 function setComic(info, comic) {
+    const startedAt = comic?.startedAt ?? (comic?.stripUrl === info.stripUrl ? info.comicStartedAt : undefined);
     for (const key of ['comicId', 'stripUrl', 'layout', 'comicStartedAt']) delete info[key];
     if (info.pickedUrl !== comic?.stripUrl) delete info.pickedUrl;
     if (!comic) return;
     Object.assign(info, { comicId: comic.comicId, stripUrl: comic.stripUrl, layout: comic.layout });
-    if (comic.startedAt) info.comicStartedAt = comic.startedAt;
+    if (startedAt) info.comicStartedAt = startedAt;
 }
 
 export function pickComic(message, url) {
@@ -239,6 +244,71 @@ export function pickComic(message, url) {
     info.pickedUrl = url;
     setComic(info, choice);
     return true;
+}
+
+// Replay only the named removals. In particular, the active swipe may have
+// attachments or metadata of its own which must not be copied over from extra.
+function dismissFromGallery(extra, pending) {
+    const info = extra.storyDirector;
+    const urls = new Set();
+    for (const { url, jobIds = [] } of pending) {
+        if (!isGeneratedUrl(url)) continue;
+        urls.add(url);
+        const index = extra.media?.findIndex(item => item?.url === url);
+        if (index >= 0) {
+            extra.media = extra.media.filter(item => item?.url !== url);
+            if (extra.media_index >= index) extra.media_index = Math.max(0, extra.media_index - 1);
+            if (!extra.media.length) delete extra.inline_image;
+        }
+        for (const id of jobIds) remember(info, 'jobIds', id);
+        remember(info, 'attachedUrls', url);
+        remember(info, 'dismissedUrls', url);
+    }
+    const comics = comicsInGallery(extra, info);
+    info.comics = Array.isArray(info.comics) ? info.comics.filter(c => !urls.has(c?.stripUrl)) : comics;
+    if (urls.has(info.pickedUrl)) delete info.pickedUrl;
+    if (!info.comicId || urls.has(info.stripUrl)) setComic(info, preferredComic(info, comics));
+    if (urls.has(info.videoUrl)) {
+        for (const key of ['videoId', 'videoUrl', 'videoStartedAt']) delete info[key];
+    }
+}
+
+// Compare the JSON fields ST actually saves, independent of object key order.
+// Undefined properties (e.g. optional swipe timestamps) are omitted on the wire.
+function sameJson(a, b) {
+    if (a === b) return true;
+    if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+    if (Array.isArray(a) || Array.isArray(b)) {
+        return Array.isArray(a) && Array.isArray(b) && a.length === b.length &&
+            a.every((value, index) => sameJson(value, b[index]));
+    }
+    const keys = obj => Object.keys(obj).filter(key => obj[key] !== undefined);
+    const fields = keys(a);
+    return fields.length === keys(b).length && fields.every(key => Object.hasOwn(b, key) && sameJson(a[key], b[key]));
+}
+
+// The host saves the whole chat. Allow only the result of deleting the pending
+// URLs from a copy of the saved target, including its own active swipe.
+export function matchesRemovalChat(chat, disk, index, entries) {
+    if (chat.length !== disk.length) return false;
+    const expected = structuredClone(disk[index]);
+    if (!syncDeletedMedia(expected, undefined, { pending: entries })) return false;
+    const swipe = message => message.swipe_info?.[message.swipe_id ?? 0]?.extra;
+    const local = chat[index];
+    for (const [before, after, current] of [
+        [disk[index].extra, expected.extra, local.extra],
+        [swipe(disk[index]), swipe(expected), swipe(local)],
+    ]) {
+        if (!before?.media?.length || !current || !after) continue;
+        if (current.media_index === before.media_index) after.media_index = before.media_index;
+        if (after.media?.length !== 0) continue;
+        // Native removal can leave an empty array or drop the gallery entirely.
+        if (!Object.hasOwn(current, 'media')) delete after.media;
+        if (current.inline_image !== undefined && current.inline_image === before.inline_image) {
+            after.inline_image = current.inline_image;
+        }
+    }
+    return disk.every((message, i) => sameJson(i === index ? expected : message, chat[i]));
 }
 
 // ST branches from swipe_info, but its gallery delete edits the live extra only.
@@ -251,18 +321,17 @@ export function syncDeletedMedia(message, deletedUrl, { pending = [], onRemoved 
     if (snapshot?.storyDirector && snapshot.storyDirector.messageUid !== info.messageUid) return false;
     const extra = message.extra;
     if (extra.media != null && !Array.isArray(extra.media)) return false;
-    const removed = new Set();
-    for (const { url, jobIds = [] } of pending) {
-        if (!isGeneratedUrl(url)) continue;
-        const index = extra.media?.findIndex(item => item?.url === url);
-        if (index >= 0) {
-            extra.media = extra.media.filter(item => item?.url !== url);
-            if (extra.media_index >= index) extra.media_index = Math.max(0, extra.media_index - 1);
-            if (!extra.media.length) delete extra.inline_image;
+    if (pending.length) {
+        if (snapshot?.media != null && !Array.isArray(snapshot.media)) return false;
+        dismissFromGallery(extra, pending);
+        if (swipe) {
+            swipe.extra ??= {};
+            swipe.extra.storyDirector ??= structuredClone(info);
+            dismissFromGallery(swipe.extra, pending);
         }
-        for (const id of jobIds) remember(info, 'jobIds', id);
-        removed.add(url);
+        return true;
     }
+    const removed = new Set();
     const current = new Set(extra.media?.map(item => item?.url));
     const missing = url => isGeneratedUrl(url) && !current.has(url);
     for (const url of Array.isArray(info.attachedUrls) ? info.attachedUrls : []) {
