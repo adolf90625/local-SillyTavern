@@ -12,7 +12,7 @@ import { validate } from '../../../plugins/story-director/contract.mjs';
 import { api, ApiError } from '../api.js';
 import { attachResult } from '../binding.js';
 import { fallbackCapabilities } from '../config.js';
-import { createProgress, openStudio, showIssue } from '../ui.js';
+import { createProgress, mountControls, openStudio, showIssue } from '../ui.js';
 
 // Minimal DOM surface for running the real extension modules in Node without
 // opening or saving any SillyTavern chat. Use the host's HTML/CSS parsers.
@@ -432,6 +432,25 @@ test('extension initializes both controls from capabilities, changes ST only on 
     await flush();
     assert.equal(release.mock.callCount(), 1);
     assert.equal(button.disabled, false);
+});
+
+test('The refresh warning stays visible outside collapsed controls until cleared', t => {
+    const doc = dom(t);
+    doc.insertAdjacentHTML('beforeend', '<div id="chat"></div>');
+    const controls = mountControls({ enabled: true, layout: 'single', style: 'anime' }, {
+        inlining: () => false, releasing: () => false, health() {}, release() {}, disableInlining() {},
+    });
+    const warning = doc.querySelector('.sdr-stale[role="alert"]');
+    assert.equal(warning.hidden, true);
+    assert.equal(warning.parentNode, doc.getElementById('chat').parentNode);
+    controls.setStale(true);
+    assert.equal(warning.hidden, false);
+    assert.match(warning.textContent, /另一台设备.*合并.*发送消息.*编辑正文.*原生图库删除.*刷新.*覆盖/);
+    controls.setHealth(ready);
+    controls.refresh();
+    assert.equal(warning.hidden, false);
+    controls.setStale(false);
+    assert.equal(warning.hidden, true);
 });
 
 test('first-row layout controls stay synced across both surfaces, styles and capsule', async t => {

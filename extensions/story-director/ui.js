@@ -64,6 +64,11 @@ export function mountControls(settings, actions) {
     const pill = el('summary');
     const body = el('div', 'sdr-controls');
     quick.append(pill, body);
+    // Keep the warning visible even when the quick controls are collapsed.
+    const stale = el('div', 'sdr sdr-stale', '另一台设备已更新聊天，作品变更已安全合并。发送消息、编辑正文或使用原生图库删除前，请先刷新聊天，以免覆盖新记录。');
+    stale.setAttribute('role', 'alert');
+    stale.hidden = true;
+    document.getElementById('chat').before(stale);
     document.getElementById('chat').before(quick);
     quick.ontoggle = () => { if (quick.open) actions.health(); };
 
@@ -126,6 +131,7 @@ export function mountControls(settings, actions) {
     refresh();
     return {
         refresh,
+        setStale(value) { stale.hidden = !value; },
         setCapabilities(value) { config = value; refresh(); },
         setHealth(value) { health = value; refresh(); },
         settingsPanel(html) {

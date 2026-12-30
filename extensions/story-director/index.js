@@ -269,6 +269,25 @@ async function choosePanel(row) {
     }
 }
 
+// ST migrates rendered messages and exposes non-enumerable compatibility
+// getters. Unrendered rows and swipe snapshots can still have plain keys.
+function hasLegacyMedia(extra) {
+    return extra && (Array.isArray(extra.image_swipes) ||
+        ['file', 'image', 'video'].some(key => Object.prototype.propertyIsEnumerable.call(extra, key)));
+}
+
+function normalizeLoadedMessage(ctx, message, local) {
+    const active = message.swipe_id ?? 0;
+    const swipe = message.swipe_info?.[active];
+    const migrate = hasLegacyMedia(message.extra) && !hasLegacyMedia(local?.extra);
+    const migrateSwipe = hasLegacyMedia(swipe?.extra) && !hasLegacyMedia(local?.swipe_info?.[active]?.extra);
+    if (!migrate && !migrateSwipe) return message;
+    const copy = structuredClone(message);
+    if (migrate) ctx.ensureMessageMediaIsArray(copy);
+    if (migrateSwipe) ctx.ensureMessageMediaIsArray(copy.swipe_info[active]);
+    return copy;
+}
+
 async function readSavedChat(ctx, binding, signal) {
     const chat = await api.savedChat(ctx, binding, signal);
     if (!Array.isArray(chat) || chat.some(row => !row || typeof row !== 'object' || Array.isArray(row))) {
@@ -280,11 +299,19 @@ async function readSavedChat(ctx, binding, signal) {
     if (header && (!header.chat_metadata || typeof header.chat_metadata !== 'object' || Array.isArray(header.chat_metadata))) {
         throw new Error('Invalid chat metadata');
     }
-    return { header, messages: header ? chat.slice(1) : chat };
+    const rows = header ? chat.slice(1) : chat;
+    return { header, messages: rows.map((row, i) => normalizeLoadedMessage(ctx, row, ctx.chat[i])) };
 }
 
 function sameHeader(ctx, { header }) {
-    return header?.chat_metadata == null || ctx.chatMetadata == null || sameJson(header.chat_metadata, ctx.chatMetadata);
+    const saved = header?.chat_metadata;
+    if (saved == null) return true;
+    const metadata = ctx.chatMetadata ?? {};
+    // Only a missing identifier is generated on load. Compare every other field.
+    if (!saved.integrity && typeof metadata.integrity === 'string' && metadata.integrity.length) {
+        return sameJson({ ...saved, integrity: metadata.integrity }, metadata);
+    }
+    return sameJson(saved, metadata);
 }
 
 // Pending artwork stays visible while a skipped save is retried. Keep this state
@@ -429,8 +456,18 @@ async function saveVerified(ctx, binding, message, signal, { check, patch, guard
             // The host may leave the old gallery cursor after splicing an item.
             for (const [local, remote] of [[message.extra, saved.extra],
                 [message.swipe_info?.[binding.swipeId]?.extra, swipe?.extra]]) {
-                if (local && remote && sameJson(local.media, remote.media)) local.media_index = remote.media_index;
+                if (!local || !remote) continue;
+                // A native last-item deletion can drop the array or leave its inline flag.
+                if (remote.media?.length === 0 && (local.media === undefined || local.media?.length === 0)) {
+                    local.media ??= [];
+                    if (remote.inline_image === undefined) delete local.inline_image;
+                }
+                if (sameJson(local.media, remote.media)) local.media_index = remote.media_index;
             }
+        }
+        if ((patch?.op === 'attach' || patch?.op === 'dismiss') &&
+            (!sameHeader(context(), disk) || !samePageMessages(chat, disk.messages, message))) {
+            warnMerged();
         }
         return true;
     } catch (error) {
@@ -439,6 +476,14 @@ async function saveVerified(ctx, binding, message, signal, { check, patch, guard
     } finally {
         clearTimeout(timer);
     }
+}
+
+function samePageMessages(chat, disk, message) {
+    if (sameJson(chat, disk)) return true;
+    // A manual pick is local UI state. Require both exact snapshots.
+    const selection = selections.get(message);
+    return selection && sameJson(message, selection.after) &&
+        sameJson(chat.with(chat.indexOf(message), selection.before), disk);
 }
 
 async function ensureBinding(ctx, binding, message, signal) {
@@ -456,11 +501,7 @@ async function ensureBinding(ctx, binding, message, signal) {
         return false;
     }
     if (saved?.extra?.storyDirector?.messageUid === messageUid) {
-        // A manual selection in a legacy gallery is local UI state. Compare its
-        // entire pre-selection message and reject any subsequent change.
-        const selection = selections.get(message);
-        const baseline = selection && sameJson(message, selection.after) ? chat.with(messageIndex, selection.before) : chat;
-        if ((sameJson(chat, disk.messages) || (baseline !== chat && sameJson(baseline, disk.messages))) &&
+        if (samePageMessages(chat, disk.messages, message) &&
             removalTarget({ ...ctx, chat: disk.messages }, binding)?.index === messageIndex) return true;
         warnStale(message);
         return false;
@@ -639,7 +680,23 @@ async function finish(task) {
             return;
         }
     } else {
-        syncArtwork(message, before, () => syncMesToSwipe(index));
+        // The server migrates the active snapshot too. Preserve its own legacy
+        // attachments in the local gallery without changing the retry baseline.
+        syncArtwork(message, normalizeLoadedMessage(ctx, before), () => syncMesToSwipe(index));
+        // A video leaves a manual comic pick local. Apply the same video to the
+        // exact pre-pick copy so the next comparison still checks every field.
+        const selection = selections.get(message);
+        if (job.kind === 'video' && selection && sameJson(before, selection.after)) {
+            const baseline = structuredClone(selection.before);
+            const shadow = { ...ctx, chat: ctx.chat.with(index, baseline) };
+            if (attachResult(shadow, job)) {
+                const swipe = baseline.swipe_info?.[baseline.swipe_id ?? 0];
+                if (swipe) syncArtwork(baseline, normalizeLoadedMessage(ctx, selection.before), () => {
+                    swipe.extra = structuredClone(baseline.extra);
+                });
+                selections.set(message, { before: baseline, after: structuredClone(message) });
+            }
+        }
     }
     const row = rowFor(index);
     if (row && added) ctx.appendMediaToMessage(message, jQuery(row), SCROLL_BEHAVIOR.KEEP);
@@ -892,8 +949,17 @@ function writeBlocked(ctx) {
     return staleChat(ctx) || removalQueue(ctx).entries.some(entry => removalTarget(ctx, entry));
 }
 
+let mergedStale = false;
+
+function warnMerged() {
+    if (mergedStale) return;
+    mergedStale = true;
+    controls.setStale?.(true);
+    toastr.warning('另一台设备已更新聊天，作品变更已安全合并到磁盘。发送消息、编辑正文或使用原生图库删除前，请先刷新聊天，以免覆盖新记录。');
+}
+
 function warnStale(message) {
-    if (!staleChat(context())) toastr.warning('聊天内容或作品已更新，工坊已暂停写入。请刷新聊天后再操作。');
+    if (!mergedStale && !staleChat(context())) toastr.warning('聊天内容或作品已更新，工坊已暂停写入。请刷新聊天后再操作。');
     staleMessages.add(message);
 }
 
@@ -1001,6 +1067,15 @@ function redrawGallery(ctx, message) {
     if (row) ctx.appendMediaToMessage(message, jQuery(row), SCROLL_BEHAVIOR.KEEP);
 }
 
+// Native deletion edits the displayed gallery, but its active swipe may
+// still store the same attachments under plain keys. Convert it only when
+// replaying an actual removal, before syncDeletedMedia updates its array.
+function prepareRemoval(ctx, message) {
+    const swipe = message.swipe_info?.[message.swipe_id ?? 0];
+    if (hasLegacyMedia(message.extra)) ctx.ensureMessageMediaIsArray(message);
+    if (hasLegacyMedia(swipe?.extra)) ctx.ensureMessageMediaIsArray(swipe);
+}
+
 function reconcileMedia(messages, { url, nativeSave, loading, rendering } = {}) {
     const ctx = context();
     const queue = removalQueue(ctx);
@@ -1010,6 +1085,7 @@ function reconcileMedia(messages, { url, nativeSave, loading, rendering } = {}) 
         syncDeletedMedia(message, url, { onRemoved(urls) {
             const binding = mediaBinding(ctx, message);
             if (removalTarget(ctx, binding)?.message !== message) return;
+            prepareRemoval(ctx, message);
             for (const removed of urls) {
                 if (queue.entries.some(item => sameTarget(item, binding) && item.url === removed)) continue;
                 const jobs = message.extra.storyDirector.jobIds;
@@ -1033,6 +1109,7 @@ function reconcileMedia(messages, { url, nativeSave, loading, rendering } = {}) 
     }
     for (const [message, entries] of batches) {
         if (loading) {
+            prepareRemoval(ctx, message);
             const before = message.extra.media?.length;
             if (!syncDeletedMedia(message, undefined, { pending: entries })) continue;
             if (before !== message.extra.media?.length) redrawGallery(ctx, message);
@@ -1145,7 +1222,11 @@ document.getElementById('image_overswipe')?.addEventListener('input', () => { de
 document.getElementById('openai_media_inlining')?.addEventListener('input', () => queueMicrotask(controls.refresh));
 eventSource.on(eventTypes.SETTINGS_UPDATED, controls.refresh);
 eventSource.on(eventTypes.APP_READY, refreshChat);
-eventSource.on(eventTypes.CHAT_CHANGED, refreshChat);
+eventSource.on(eventTypes.CHAT_CHANGED, () => {
+    mergedStale = false;
+    controls.setStale?.(false);
+    refreshChat();
+});
 // ST emits the URL after removing media from the message and before saving the chat.
 eventSource.on(eventTypes.MEDIA_ATTACHMENT_DELETED, url => {
     if (isGeneratedUrl(url)) reconcileMedia(context().chat, { url, nativeSave: true });

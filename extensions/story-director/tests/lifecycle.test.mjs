@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import { setImmediate as flush } from 'node:timers/promises';
 import { Script } from 'node:vm';
 import { Jobs } from '../../../plugins/story-director/jobs.mjs';
-import { patchJsonl } from '../../../plugins/story-director/chat-store.mjs';
+import { migrateMediaToArray, patchJsonl } from '../../../plugins/story-director/chat-store.mjs';
 import { validateDismissal } from '../../../plugins/story-director/contract.mjs';
 import { api as browserApi, ApiError, chinese } from '../api.js';
 import * as binding from '../binding.js';
@@ -127,7 +127,8 @@ function fixture({ group = false, single = false, legacyServer = false } = {}) {
             groupId: group ? 'group' : null, groups: [{ id: 'group', members: ['bot.png'] }],
             eventSource, eventTypes: new Proxy({}, { get: (_, name) => name }), uuidv4: () => 'fixture-uid',
             t: String.raw, extensionSettings: { storyDirector: { enabled: !f.reloadDisabled, layout: single ? 'single' : '3panel' } },
-            renderExtensionTemplateAsync: async () => '', saveSettingsDebounced: noop, ensureMessageMediaIsArray: noop,
+            renderExtensionTemplateAsync: async () => '', saveSettingsDebounced: noop,
+            ensureMessageMediaIsArray: message => migrateMediaToArray(message.extra),
             appendMediaToMessage: () => f.renders++,
             async saveChat() {
                 if (f.paused) return;
@@ -172,7 +173,11 @@ function fixture({ group = false, single = false, legacyServer = false } = {}) {
             },
             openStudio: (binding, comic) => f.studio = { binding, comicId: comic.comicId, setCapabilities: noop,
                 dialog: { open: true, addEventListener: noop, close() { this.open = false; } } },
-            mountControls: () => ({ setCapabilities: noop, settingsPanel: noop, setHealth: noop, refresh: noop }),
+            mountControls: () => {
+                f.stale = false;
+                return { setStale: value => { f.stale = value; },
+                    setCapabilities: noop, settingsPanel: noop, setHealth: noop, refresh: noop };
+            },
             createProgress: () => ({ update: noop, node: { remove: noop } }),
             AbortController, structuredClone, toastr: { warning: text => f.warnings.push(text), info: noop, success: noop, error: assert.fail },
             setInterval: noop,
@@ -2063,6 +2068,8 @@ test('Selecting an old image changes only local selection before the video post'
     assert.ok(trace.includes('submitVideo'));
     assert.ok(trace.indexOf('submitVideo') < trace.indexOf('patchChat'));
     assert.ok(media(f.disk[0].extra).some(url => url.endsWith('.mp4')));
+    assert.equal(f.stale, false);
+    assert.deepEqual(f.warnings, []);
 });
 
 test('A stale first binding never writes or submits when only another message changed', async () => {
@@ -2128,3 +2135,179 @@ test('An edit during manifest lookup blocks a reroll before submission', async (
     assert.deepEqual(b.submissions, []);
     assert.match(b.warnings.at(-1), /刷新/);
 });
+
+function oldHeader(f) {
+    f.header = { tainted: true, variables: { count: 1 } };
+    f.ctx.chatMetadata = { ...copy(f.header), integrity: 'created-on-load' };
+}
+
+test('Round 6 old header accepts a load-time ID across generations but protects variables', async () => {
+    const f = fixture();
+    oldHeader(f);
+    const header = copy(f.header);
+    await f.generate();
+    await f.generate();
+    assert.deepEqual(f.acks, ['sdj-1', 'sdj-2']);
+    assert.deepEqual(f.header, header);
+    assert.deepEqual(f.warnings, []);
+    assert.equal(f.stale, false);
+    f.header.variables.count++;
+    const before = copy(f.disk);
+    await f.generate();
+    assert.equal(f.submissions.length, 2);
+    assert.deepEqual(f.disk, before);
+    assert.equal(f.header.variables.count, 2);
+    assert.match(f.warnings.at(-1), /刷新/);
+});
+
+for (const change of ['tainted', 'existing ID', 'empty local ID', 'numeric local ID', 'missing local metadata']) {
+    test('Round 6 header rejects ' + change, async () => {
+        const f = fixture();
+        oldHeader(f);
+        if (change === 'tainted') f.header.tainted = false;
+        if (change === 'existing ID') f.header.integrity = 'different';
+        if (change === 'empty local ID') f.ctx.chatMetadata.integrity = '';
+        if (change === 'numeric local ID') f.ctx.chatMetadata.integrity = 1;
+        if (change === 'missing local metadata') delete f.ctx.chatMetadata;
+        await f.generate();
+        assert.deepEqual(f.writes, []);
+        assert.deepEqual(f.submissions, []);
+        assert.match(f.warnings.at(-1), /刷新/);
+    });
+}
+
+function oldImage(f, gallery) {
+    const disk = f.disk[0].extra;
+    const local = f.message.extra;
+    disk.image = '/flower.png';
+    local.media = [{ type: 'image', url: disk.image }];
+    if (gallery) {
+        disk.image_swipes = ['/tree.png', disk.image];
+        disk.file = { name: 'notes.txt' };
+        disk.video = '/garden.mp4';
+        local.media.unshift({ type: 'image', url: '/tree.png' });
+        local.media.push({ type: 'video', url: '/garden.mp4' });
+        Object.assign(local, { media_display: 'gallery', media_index: 1, files: [copy(disk.file)] });
+        // The active snapshot can still be in the format read from disk.
+        Object.assign(active(f.disk[0]), copy(disk));
+        Object.assign(active(f.message), copy(disk));
+    }
+}
+
+for (const gallery of [false, true]) {
+    test('Round 6 legacy media stay in load order across three generations, gallery=' + gallery, async () => {
+        const f = fixture({ single: true });
+        oldImage(f, gallery);
+        const old = copy(f.message.extra);
+        const untouched = { mes: 'Earlier', extra: { image: '/earlier.png' } };
+        f.disk.push(copy(untouched));
+        f.ctx.chat.push({ mes: 'Earlier', extra: { media: [{ type: 'image', url: '/earlier.png' }] } });
+        const release = await holdResult(f);
+        assert.equal(f.disk[0].extra.image, '/flower.png');
+        assert.equal(f.disk[0].extra.media, undefined);
+        await release();
+        await f.generate();
+        await f.generate();
+        assert.deepEqual(f.acks, ['sdj-1', 'sdj-2', 'sdj-3']);
+        assert.equal(f.stale, false);
+        assert.deepEqual(f.warnings, []);
+        assert.deepEqual(f.disk[1], untouched);
+        for (const extra of [f.disk[0].extra, active(f.disk[0])]) {
+            assert.deepEqual(extra.media.slice(0, old.media.length), old.media);
+            assert.deepEqual(extra.files, old.files);
+            assert.equal(extra.media.length, old.media.length + 3);
+            assert.equal(extra.media_index, extra.media.length - 1);
+        }
+    });
+}
+
+for (const change of ['image', 'file', 'video', 'image_swipes', 'text', 'append', 'swipe']) {
+    test('Round 6 legacy comparison still rejects a real edit to ' + change, async () => {
+        const f = fixture();
+        oldImage(f, true);
+        const message = f.disk[0];
+        if (change === 'text') message.mes = 'Changed';
+        else if (change === 'append') f.disk.push({ mes: 'Next' });
+        else if (change === 'swipe') {
+            message.swipes.push('Next');
+            message.swipe_info.push({ extra: {} });
+        } else if (change === 'file') message.extra.file.name = 'other.txt';
+        else if (change === 'image_swipes') message.extra.image_swipes.reverse();
+        else message.extra[change] = '/other';
+        const before = copy(f.disk);
+        await f.generate();
+        assert.deepEqual(f.disk, before);
+        assert.deepEqual(f.writes, []);
+        assert.deepEqual(f.submissions, []);
+        assert.match(f.warnings.at(-1), /刷新/);
+        assert.equal(f.stale, false);
+    });
+}
+
+test('Round 6 removal preserves old media on a rendered message and its unrendered swipe', async () => {
+    const f = fixture();
+    await f.generate();
+    const file = { name: 'notes.txt' };
+    for (const extra of [f.disk[0].extra, active(f.disk[0])]) {
+        Object.assign(extra, { image: '/old.png', file });
+    }
+    f.ctx.chat = copy(f.disk);
+    f.ctx.ensureMessageMediaIsArray(f.message);
+    f.message.extra.media.splice(0, 1);
+    await f.emit('MESSAGE_UPDATED', 0);
+    assert.equal(f.dismissalAcks.length, 1);
+    assert.equal(f.stale, false);
+    assert.deepEqual(f.warnings, []);
+    for (const extra of [f.disk[0].extra, active(f.disk[0])]) {
+        assert.deepEqual(extra.media, [{ type: 'image', url: '/old.png' }]);
+        assert.deepEqual(extra.files, [file]);
+    }
+});
+
+for (const operation of ['attach', 'dismiss']) {
+    for (const change of ['none', 'append', 'edit', 'variables']) {
+        test('Round 6 refresh notice after ' + operation + ' with ' + change, async () => {
+            const f = fixture();
+            oldHeader(f);
+            await f.generate();
+            assert.deepEqual(f.warnings, []);
+            const patch = f.app.api.patchChat;
+            let patched = false;
+            f.app.api.patchChat = async (body, ...rest) => {
+                assert.equal(body.op, operation);
+                patched = true;
+                if (change === 'append') f.disk.push({ mes: 'New', extra: {} });
+                if (change === 'edit') f.disk[0].mes = 'Updated';
+                if (change === 'variables') f.header.variables.count++;
+                return patch(body, ...rest);
+            };
+            if (operation === 'attach') {
+                await f.generate();
+                assert.deepEqual(f.acks, ['sdj-1', 'sdj-2']);
+                assert.equal(media(f.disk[0].extra).length, 2);
+            } else {
+                f.message.extra.media.splice(0, 1);
+                await f.emit('MESSAGE_UPDATED', 0);
+                assert.equal(media(f.disk[0].extra).length, 0);
+                assert.equal(f.dismissalAcks.length, 1);
+            }
+            assert.ok(patched);
+            if (change === 'none') {
+                assert.equal(f.stale, false);
+                assert.deepEqual(f.warnings, []);
+                return;
+            }
+            if (change === 'append') assert.equal(f.disk.at(-1).mes, 'New');
+            if (change === 'edit') assert.equal(f.disk[0].mes, 'Updated');
+            if (change === 'variables') assert.equal(f.header.variables.count, 2);
+            assert.equal(f.stale, true);
+            assert.match(f.warnings[0], /另一台设备.*安全合并.*磁盘.*发送消息.*编辑正文.*原生图库删除.*刷新.*覆盖/);
+            await f.online();
+            assert.equal(f.stale, true);
+            assert.equal(f.warnings.length, 1);
+            f.ctx.chat = copy(f.disk);
+            await f.emit('CHAT_CHANGED');
+            assert.equal(f.stale, false);
+        });
+    }
+}

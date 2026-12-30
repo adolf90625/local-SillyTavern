@@ -92,6 +92,69 @@ for (const group of [false, true]) {
     });
 }
 
+for (const gallery of [false, true]) {
+    test('Legacy attachments survive bind, two deliveries and dismissal, gallery=' + gallery, t => {
+        const { store, write, read, raw, patch, unchanged } = setup(t);
+        const message = structuredClone(original);
+        const file = { name: 'notes.txt', url: '/notes.txt' };
+        const legacy = { image: '/second.png', video: '/clip.mp4', file };
+        if (gallery) legacy.image_swipes = ['/first.png', null, '', '/second.png'];
+        message.extra = { ...legacy, other: true };
+        message.swipe_info[1].extra = { ...legacy, note: 1 };
+        message.swipe_info[0].extra.image = '/inactive.png';
+        const tail = suffix + '  { "mes": "Next", "extra": { "image": "/untouched.png" } }\r\n';
+        write(message, header, tail);
+        const apply = (request, status) => {
+            assert.equal(patch(request), status);
+            const current = read();
+            assert.equal(raw(), header + JSON.stringify(current) + tail);
+            assert.deepEqual(current.swipe_info[0], message.swipe_info[0]);
+            assert.equal(current.swipe_info[1].extra.note, 1);
+            return [current.extra, current.swipe_info[1].extra];
+        };
+        for (const extra of apply(bind, 'bound')) {
+            for (const key of Object.keys(legacy)) assert.deepEqual(extra[key], legacy[key]);
+            assert.equal(extra.media, undefined);
+            assert.equal(extra.files, undefined);
+        }
+        const old = [{ type: 'image', url: '/second.png' }, { type: 'video', url: '/clip.mp4' }];
+        if (gallery) old.unshift({ type: 'image', url: '/first.png' });
+        const second = { ...attach, jobId: 'sdj-next' };
+        const nextUrl = '/user/images/story-director/sdc-next/strip.png';
+        store.saveJob({ ...job, jobId: second.jobId, startedAt: 3, result: { comicId: 'sdc-next', stripUrl: nextUrl } });
+        for (const [request, urls] of [[attach, [url]], [second, [url, nextUrl]], [dismiss, [nextUrl]]]) {
+            for (const extra of apply(request, request === dismiss ? 'dismissed' : 'attached')) {
+                for (const key of Object.keys(legacy)) assert.ok(!Object.hasOwn(extra, key));
+                assert.deepEqual(extra.files, [file]);
+                assert.deepEqual(extra.media.slice(0, old.length), old);
+                assert.deepEqual(extra.media.slice(old.length).map(item => item.url), urls);
+                assert.equal(extra.media_index, extra.media.length - 1);
+                assert.equal(extra.media_display, gallery ? 'gallery' : undefined);
+            }
+        }
+        unchanged(attach, 'dismissed');
+    });
+}
+
+test('Dismiss migrates legacy copies before locating a removed URL and retains the selected image', t => {
+    const { write, patch, read, unchanged } = setup(t);
+    patch(bind);
+    const message = read();
+    for (const extra of [message.extra, message.swipe_info[1].extra]) {
+        Object.assign(extra, { media: [audio], image_swipes: [url, '/keep.png'], image: '/keep.png',
+            files: [{ name: 'first' }], file: { name: 'second' }, video: '/clip.mp4' });
+    }
+    write(message);
+    unchanged({ ...dismiss, urls: [movie] }, 'already_dismissed');
+    assert.equal(patch(dismiss), 'dismissed');
+    for (const extra of [read().extra, read().swipe_info[1].extra]) {
+        assert.deepEqual(extra.media, [audio, { type: 'image', url: '/keep.png' }, { type: 'video', url: '/clip.mp4' }]);
+        assert.equal(extra.media_index, 1);
+        assert.deepEqual(extra.files, [{ name: 'first' }, { name: 'second' }]);
+        assert.ok(!['image', 'image_swipes', 'file', 'video'].some(key => Object.hasOwn(extra, key)));
+    }
+});
+
 test('Route scopes directory requirements to patch and never creates a missing chat', async t => {
     const { dirs, file } = setup(t);
     let handler;

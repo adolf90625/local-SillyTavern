@@ -85,6 +85,45 @@ function remember(info, key, value) {
     if (!list.includes(value)) list.push(value);
 }
 
+// Match ST's ensureMessageMediaIsArray for plain JSON. Only the target and
+// its active swipe are eligible, and a no-op patch never serializes them.
+export function migrateMediaToArray(extra) {
+    if (Object.hasOwn(extra, 'file')) {
+        if (!Array.isArray(extra.files)) extra.files = [];
+        if (extra.file) extra.files.push(extra.file);
+        delete extra.file;
+    }
+    const swipes = Array.isArray(extra.image_swipes);
+    const image = Object.hasOwn(extra, 'image');
+    const video = Object.hasOwn(extra, 'video');
+    if (!swipes && !image && !video) return;
+    const media = extra.media ??= [];
+    const valid = url => typeof url === 'string' && url.length > 0;
+    if (swipes) {
+        for (const url of extra.image_swipes) {
+            if (!valid(url)) continue;
+            extra.media_display = 'gallery';
+            media.push({ type: 'image', url });
+        }
+        delete extra.image_swipes;
+    }
+    if (image) {
+        if (valid(extra.image)) media.push({ type: 'image', url: extra.image });
+        if (extra.media_display === 'gallery') {
+            const index = media.findIndex(item => item.url === extra.image);
+            if (index >= 0) extra.media_index = index;
+        }
+        delete extra.image;
+        // Only a plain image triggers URL deduplication, before adding video.
+        const seen = new Set();
+        extra.media = media.filter(item => !seen.has(item.url) && seen.add(item.url));
+    }
+    if (video) {
+        if (valid(extra.video)) extra.media.push({ type: 'video', url: extra.video });
+        delete extra.video;
+    }
+}
+
 function addArtwork(extra, { result, startedAt, jobId, kind }, url) {
     const info = extra.storyDirector;
     const video = kind === 'video';
@@ -229,6 +268,9 @@ function transform(bytes, request, store) {
         }
     }
     const target = locate(messages, request);
+    if (request.op === 'attach' || request.op === 'dismiss') {
+        for (const extra of target.copies) migrateMediaToArray(extra);
+    }
     const status = { bind, attach, dismiss }[request.op](target, request, store);
     const changed = status === 'bound' || status === 'attached' || (request.op === 'dismiss' && status === 'dismissed');
     if (changed) lines[offsets.get(target.message)] = JSON.stringify(target.message);

@@ -76,6 +76,17 @@
 .sdr-style-note summary { cursor: pointer; }
 .sdr-style-note p { margin-block: .5em; }
 .sdr-controls, .sdr-editor { display: grid; gap: 10px; }
+.sdr-stale {
+    flex: none;
+    width: min(calc(100% - 12px), 650px);
+    margin: 4px auto 0;
+    padding: 8px 12px;
+    border-left: 4px solid var(--sdr-accent);
+    border-radius: 8px;
+    background: #48362d;
+    color: #ffdfbe;
+}
+.sdr-stale[hidden] { display: none !important; }
 .sdr-quick {
     background: rgb(26 27 37 / 96%);
     border: 1px solid var(--sdr-edge);
