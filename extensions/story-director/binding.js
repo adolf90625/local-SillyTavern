@@ -23,7 +23,7 @@ export function summary(settings, config = fallbackCapabilities) {
 }
 
 function character(ctx, message) {
-    if (!ctx.groupId) return ctx.characters[ctx.characterId];
+    if (ctx.groupId == null) return ctx.characters[ctx.characterId];
     const members = ctx.groups.find(g => g.id == ctx.groupId)?.members ?? [];
     const avatar = message.original_avatar || members[0];
     return ctx.characters.find(c => c.avatar === avatar);
@@ -72,10 +72,12 @@ export function createBinding(ctx, messageIndex) {
     if (uid && ctx.chat.some(m => m !== message && uidOf(ctx, m) === uid)) {
         throw new Error('有两楼的标识完全相同，为避免贴错作品，已暂停生成。');
     }
-    if (!uid) message.extra.storyDirector = { messageUid: ctx.uuidv4() };
+    if (!uid) message.extra.storyDirector = {
+        messageUid: ctx.uuidv4(),
+        sourceDate: message.send_date == null ? null : String(message.send_date),
+        sourceSwipeId: message.swipe_id ?? 0,
+    };
     const info = message.extra.storyDirector;
-    info.sourceDate = message.send_date == null ? null : String(message.send_date);
-    info.sourceSwipeId = message.swipe_id ?? 0;
     return {
         chatId: chatIdOf(ctx),
         characterAvatar: card?.avatar ?? message.original_avatar ?? '',
@@ -275,7 +277,7 @@ function dismissFromGallery(extra, pending) {
 
 // Compare the JSON fields ST actually saves, independent of object key order.
 // Undefined properties (e.g. optional swipe timestamps) are omitted on the wire.
-function sameJson(a, b) {
+export function sameJson(a, b) {
     if (a === b) return true;
     if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
     if (Array.isArray(a) || Array.isArray(b)) {
@@ -370,6 +372,27 @@ export function syncDeletedMedia(message, deletedUrl, { pending = [], onRemoved 
         else delete swipe.extra[key];
     }
     return true;
+}
+
+export function syncArtwork(message, before, sync) {
+    sync();
+    const active = message.swipe_id ?? 0;
+    const previous = before.swipe_info?.[active];
+    const swipe = message.swipe_info?.[active];
+    if (previous && swipe?.extra) {
+        // Native synchronization also copies text and other plugin data.
+        // Keep the gallery update, preserving the original swipe around it.
+        const extra = swipe.extra;
+        const artwork = ['media', 'media_index', 'media_display', 'inline_image', 'storyDirector'];
+        for (const [key, value] of Object.entries(previous.extra ?? {})) {
+            if (!artwork.includes(key) && key !== '__proto__') extra[key] = value;
+        }
+        for (const item of previous.extra?.media ?? []) {
+            if (extra.media && !extra.media.some(m => m?.url === item?.url)) extra.media.push(item);
+        }
+        message.swipe_info[active] = { ...previous, extra };
+        if (!sameJson(message.swipes, before.swipes)) message.swipes = structuredClone(before.swipes);
+    }
 }
 
 export function attachResult(ctx, job) {

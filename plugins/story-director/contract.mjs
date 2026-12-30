@@ -115,6 +115,45 @@ export function validateDismissal(body) {
     return body;
 }
 
+// Reject names that would be rewritten or truncated by the host sanitizer.
+function patchName(value) {
+    fileId(value);
+    check(value.isWellFormed() && !/[<>:"|?*\x80-\x9f]/.test(value) &&
+        !/^\.+$|[. ]$|^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\..*)?$/i.test(value) &&
+        Buffer.byteLength(value) <= 255);
+}
+
+export function validateChatPatch(body) {
+    const op = body?.op;
+    check(['bind', 'attach', 'dismiss'].includes(op));
+    fields(body, ['op', 'binding', op === 'bind' ? 'expected' : op === 'attach' ? 'jobId' : 'urls']);
+    const { binding, expected, urls } = body;
+    fields(binding, ['chatId', 'characterAvatar', 'characterName', 'messageUid', 'messageIndex', 'swipeId', 'groupId']);
+    const { chatId, characterAvatar, messageUid, swipeId, groupId } = binding;
+    patchName(chatId);
+    check(Buffer.byteLength(chatId + '.jsonl') <= 255);
+    patchName(characterAvatar);
+    check(characterAvatar.endsWith('.png'));
+    patchName(characterAvatar.slice(0, -4));
+    if (groupId != null) fileId(groupId);
+    if (Object.hasOwn(binding, 'characterName')) string(binding.characterName, 1024);
+    if (op === 'bind' || Object.hasOwn(binding, 'messageIndex')) {
+        check(Number.isSafeInteger(binding.messageIndex) && binding.messageIndex >= 0);
+    }
+    check(typeof messageUid === 'string' && /^[\w-]{1,128}$/.test(messageUid));
+    check(Number.isSafeInteger(swipeId) && swipeId >= 0 && swipeId < 0xffffffff);
+    if (op === 'bind') {
+        fields(expected, ['mes', 'send_date']);
+        string(expected.mes, 100000);
+        if (expected.send_date !== null) string(expected.send_date, 1024);
+    } else if (op === 'attach') check(validId(body.jobId, 'j'));
+    else {
+        check(Array.isArray(urls) && urls.length > 0 && urls.length <= 512);
+        for (const url of urls) validateDismissal({ binding: { chatId, characterAvatar, messageUid, swipeId }, url });
+    }
+    return body;
+}
+
 export function requireEnglish(value) {
     if (typeof value !== 'string' || !/^[\x20-\x7e\r\n\t]+$/.test(value) || !/[a-z]/i.test(value)) {
         throw new RequestError(400, 'english_required');

@@ -109,7 +109,9 @@ async function request(path, signal, body, root = base) {
 }
 
 export const api = {
-    savedChat: (ctx, binding, signal) => ctx.groupId
+    patchChat: (body, signal, groupId) => request('/chat/patch', signal, groupId == null ? body :
+        { ...body, binding: { ...body.binding, groupId: String(groupId) } }),
+    savedChat: (ctx, binding, signal) => ctx.groupId != null
         ? request('/group/get', signal, { id: binding.chatId }, '/api/chats')
         : request('/get', signal, { file_name: binding.chatId, avatar_url: binding.characterAvatar }, '/api/chats'),
     health: (signal, kind) => request(kind === 'video' ? '/health?kind=video' : '/health', signal),

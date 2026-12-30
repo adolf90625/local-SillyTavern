@@ -193,8 +193,8 @@ export class MediaStore {
         return { ...comic, ...comicFormat(comic.layout) };
     }
 
-    // Only the dismissal routes read this file. Preserve unreadable data and
-    // salvage valid records without ever returning unchecked fields.
+    // Dismissal replay and chat attachment both consult this ledger.
+    // Preserve unreadable data and return only checked records.
     dismissals() {
         const file = path.join(this.base, 'dismissals.json');
         let raw;

@@ -4,8 +4,9 @@ import { test } from 'node:test';
 import { setImmediate as flush } from 'node:timers/promises';
 import { Script } from 'node:vm';
 import { Jobs } from '../../../plugins/story-director/jobs.mjs';
+import { patchJsonl } from '../../../plugins/story-director/chat-store.mjs';
 import { validateDismissal } from '../../../plugins/story-director/contract.mjs';
-import { ApiError, chinese } from '../api.js';
+import { api as browserApi, ApiError, chinese } from '../api.js';
 import * as binding from '../binding.js';
 import * as config from '../config.js';
 
@@ -46,6 +47,7 @@ function fixture({ group = false, single = false, legacyServer = false } = {}) {
         health: async () => ({ readyForArt: true }),
         savedChat: async () => {
             const snapshot = copy(f.disk);
+            if (f.header) snapshot.unshift({ chat_metadata: copy(f.header) });
             if (f.holdRead && f.saves === 2) {
                 return new Promise(resolve => { f.releaseRead = () => resolve(snapshot); });
             }
@@ -83,6 +85,23 @@ function fixture({ group = false, single = false, legacyServer = false } = {}) {
     const matches = (a, b) => binding.sameTarget(a.binding, b.binding) &&
         a.binding.groupId === b.binding.groupId && a.url === b.url;
     if (!legacyServer) Object.assign(api, {
+        patchChat: async (body, signal, groupId) => {
+            signal.throwIfAborted();
+            if (f.paused) return;
+            const request = copy(body);
+            if (groupId != null) request.binding.groupId = String(groupId);
+            const bytes = Buffer.from([{ chat_metadata: f.header ?? {} }, ...f.disk].map(row => JSON.stringify(row)).join('\n'));
+            const { output, result } = patchJsonl(bytes, request, { ...store, dismissals: () => copy(f.dismissals) });
+            if (output !== bytes) {
+                f.writes.push(body.binding.chatId);
+                if (++f.saves === f.skipSave || f.skipAll) return;
+                const [header, ...snapshot] = output.toString().split('\n').map(line => JSON.parse(line));
+                if (f.header) f.header = header.chat_metadata;
+                if (f.staleSwipe) snapshot[0].swipe_info = copy(f.disk[0].swipe_info);
+                f.disk = snapshot;
+            }
+            return result;
+        },
         dismissals: async id => ({ dismissals: copy(f.dismissals.filter(d => d.binding.chatId === id)) }),
         dismiss: async entry => {
             if (!f.dismissals.some(d => matches(d, entry))) f.dismissals.push(validateDismissal(copy(entry)));
@@ -104,6 +123,7 @@ function fixture({ group = false, single = false, legacyServer = false } = {}) {
         };
         const ctx = f.ctx = {
             chat: copy(f.disk), chatId, characterId: 0, characters: [{ avatar: 'bot.png', name: 'Guide' }],
+            chatMetadata: copy(f.header),
             groupId: group ? 'group' : null, groups: [{ id: 'group', members: ['bot.png'] }],
             eventSource, eventTypes: new Proxy({}, { get: (_, name) => name }), uuidv4: () => 'fixture-uid',
             t: String.raw, extensionSettings: { storyDirector: { enabled: !f.reloadDisabled, layout: single ? 'single' : '3panel' } },
@@ -114,6 +134,7 @@ function fixture({ group = false, single = false, legacyServer = false } = {}) {
                 f.writes.push(ctx.chatId);
                 if (++f.saves === f.skipSave || f.skipAll) return;
                 const snapshot = copy(ctx.chat);
+                if (ctx.chatMetadata) f.header = copy(ctx.chatMetadata);
                 if (f.staleSwipe) snapshot[0].swipe_info = copy(f.disk[0].swipe_info);
                 f.disk = snapshot;
             },
@@ -362,6 +383,7 @@ test('8. Deletion before ACK survives save failures, file errors, edits and dela
 
     const plain = fixture();
     removeSwipes(plain.message);
+    plain.disk = copy(plain.ctx.chat);
     plain.dropAck = true;
     await plain.generate();
     await plain.reload();
@@ -376,6 +398,7 @@ test('8. Deletion before ACK survives save failures, file errors, edits and dela
 test('9. Branches use the corrected active swipe and preserve siblings and unrelated media', async () => {
     const f = fixture();
     f.message.extra.media = [unrelated];
+    f.disk = copy(f.ctx.chat);
     await f.generate();
     await f.generate();
     const before = media(f.message.extra);
@@ -434,6 +457,7 @@ for (const group of [false, true]) {
         test('B. Disabled delete, group=' + group + ', swipes=' + swipes + ', reopen=' + reopen, async () => {
             const f = fixture({ group, single: true });
             if (!swipes) removeSwipes(f.message);
+            f.disk = copy(f.ctx.chat);
             f.dropAck = true;
             await f.generate();
             const [url] = media(f.message.extra);
@@ -565,6 +589,7 @@ test('A. A direct reroll rechecks an older gallery before fetching its comic', a
 test('B. Persisted attachment history detects an older deletion without an event, swipe or tab entry', async () => {
     const f = fixture({ single: true });
     removeSwipes(f.message);
+    f.disk = copy(f.ctx.chat);
     f.dropAck = true;
     await f.generate();
     await f.generate();
@@ -587,6 +612,7 @@ test('B. Persisted attachment history detects an older deletion without an event
 test('B. A never-saved attachment with no snapshot recovers after a disabled reload', async () => {
     const f = fixture({ group: true, single: true });
     removeSwipes(f.message);
+    f.disk = copy(f.ctx.chat);
     f.skipSave = 2;
     await f.generate();
     const [url] = media(f.message.extra);
@@ -606,6 +632,7 @@ test('C. A hung save times out and the retry verifies the message and active swi
     const f = fixture({ group: true });
     await f.generate();
     const [url] = media(f.message.extra);
+    delete f.app.api.patchChat;
     const save = f.ctx.saveChat;
     f.ctx.saveChat = () => new Promise(() => {});
     f.message.extra.media.splice(0, 1);
@@ -730,6 +757,7 @@ for (const [reason, switchTarget] of [
 test('C. Two quick removals of different URLs share one verified save on retry', async () => {
     const f = fixture();
     f.message.extra.media = [unrelated];
+    f.disk = copy(f.ctx.chat);
     await f.generate();
     await f.generate();
     const [, first, second] = media(f.message.extra);
@@ -753,6 +781,7 @@ test('C. Two quick removals of different URLs share one verified save on retry',
 
 test('B. Missing attachment metadata on disk is repaired before ACK', async () => {
     const f = fixture();
+    delete f.app.api.patchChat;
     const save = f.ctx.saveChat;
     f.ctx.saveChat = async () => {
         await save();
@@ -1078,6 +1107,7 @@ for (const mode of ['same', 'new', 'retry', 'normal']) {
         test(`R3. ${mode} noSwipe=${noSwipe} off=${off} drop=${drop}`, async () => {
             const f = fixture({ single: true });
             if (noSwipe) removeSwipes(f.message);
+            f.disk = copy(f.ctx.chat);
             f.dropAck = drop;
             await f.generate();
             const [url] = media(f.message.extra);
@@ -1162,6 +1192,7 @@ for (const swipes of [false, true]) for (const hasUrls of [false, true]) {
     test(`R3. last swipes=${swipes} hasUrls=${hasUrls}`, async () => {
         const f = fixture({ single: true });
         if (!swipes) removeSwipes(f.message);
+        f.disk = copy(f.ctx.chat);
         for (let n = 0; n < 3; n++) await f.generate();
         const info = f.message.extra.storyDirector;
         delete info.comics;
@@ -1420,6 +1451,7 @@ for (const [field, revise] of [
 test('R4 preserve another device’s new comic and unrelated media through reload', async () => {
     const { a, b } = await twoWindowsR4();
     a.message.extra.media.push(unrelated);
+    await a.ctx.saveChat();
     await a.generate();
     const [gone, , kept] = media(a.message.extra);
     const before = copy(a.disk);
@@ -1700,4 +1732,399 @@ test('R4 HTTP 503 recovery checks sources even after the other tab has acknowled
     assert.equal(b.tools, false);
     assert.equal(b.writes.length, 0);
     assert.equal(b.timers.size, 0);
+});
+
+// Round 5. Keep the host's native gallery save separate from plugin writes.
+test('The patch transport scopes groups without modifying the job binding', async t => {
+    const original = globalThis.SillyTavern;
+    t.after(() => {
+        if (original === undefined) delete globalThis.SillyTavern;
+        else globalThis.SillyTavern = original;
+    });
+    globalThis.SillyTavern = { getContext: () => ({ getRequestHeaders: () => ({}) }) };
+    const requests = [];
+    t.mock.method(globalThis, 'fetch', async (url, init) => {
+        requests.push([url, init.method, JSON.parse(init.body)]);
+        return Response.json({ ok: true, status: 'attached' });
+    });
+    const body = { op: 'attach', binding: { chatId }, jobId: 'sdj-test' };
+    for (const group of [null, 0]) await browserApi.patchChat(body, undefined, group);
+    assert.deepEqual(requests, [
+        ['/api/plugins/story-director/chat/patch', 'POST', body],
+        ['/api/plugins/story-director/chat/patch', 'POST', { ...body, binding: { chatId, groupId: '0' } }],
+    ]);
+    assert.deepEqual(body.binding, { chatId });
+});
+
+async function holdResult(f) {
+    const gate = Promise.withResolvers();
+    const fetchJob = f.app.api.job;
+    f.app.api.job = async (...args) => {
+        const job = await fetchJob(...args);
+        await gate.promise;
+        return job;
+    };
+    await f.generate();
+    assert.equal(f.requests.at(-1), 'job');
+    return async () => { gate.resolve(); await settle(); };
+}
+
+function forbidHostSave(f) {
+    const calls = [];
+    f.ctx.saveChat = async () => { calls.push(f.ctx.chatId); };
+    return () => assert.deepEqual(calls, []);
+}
+
+for (const edit of [false, true]) {
+    for (const action of ['during', 'create', 'video', 'reroll', 'reload']) {
+        test('Round 5 other device ' + action + ' edit=' + edit, async () => {
+            const { a, b } = await twoWindowsR4();
+            b.submissions.length = 10;
+            const noSave = forbidHostSave(b);
+            const release = action === 'during' && await holdResult(b);
+            await reviseR4(a, edit);
+            if (action === 'reload') await b.reload();
+            const before = copy(a.disk);
+            if (release) await release();
+            else if (action === 'reroll') await b.generate({ panel: 1 });
+            else if (action === 'video') await b.generate({ video: { comicId: 'sdc-1' } });
+            else await b.generate();
+            noSave();
+            assert.equal(a.disk.at(-1).mes, 'R4-new');
+            if (release || action === 'reload') {
+                assert.deepEqual(b.acks, ['sdj-11']);
+                assert.equal(media(a.disk[0].extra).length, 2);
+                assert.deepEqual(media(active(a.disk[0])), media(a.disk[0].extra));
+                assert.equal(b.writes.length, 1);
+            } else {
+                assert.deepEqual(a.disk, before);
+                assert.equal(b.writes.length, 0);
+                assert.ok(!b.requests.some(name => name.startsWith('submit') || name === 'patchChat'));
+                assert.match(b.warnings.at(-1), /刷新/);
+            }
+        });
+    }
+}
+
+for (const event of ['online', 'swipe', 'fresh']) {
+    test('Round 5 lost ACK stays read-only on ' + event, async () => {
+        const f = fixture({ single: true });
+        f.dropAck = true;
+        await f.generate();
+        f.disk.push({ mes: 'New', extra: {} });
+        const before = copy(f.disk);
+        const writes = f.writes.length;
+        const requests = f.requests.length;
+        f.dropAck = false;
+        if (event === 'fresh') await f.reload();
+        else if (event === 'online') await f.online();
+        else await f.emit('MESSAGE_SWIPED', 0);
+        assert.deepEqual(f.acks, ['sdj-1']);
+        assert.deepEqual(f.disk, before);
+        assert.equal(f.writes.length, writes);
+        assert.ok(!f.requests.slice(requests).includes('patchChat'));
+    });
+}
+
+for (const event of ['online', 'picker', 'reload']) {
+    test('Round 5 never-saved artwork survives ' + event, async () => {
+        const f = fixture({ single: true });
+        const release = await holdResult(f);
+        f.paused = true;
+        await release();
+        f.paused = false;
+        const [url] = media(f.message.extra);
+        assert.ok(url);
+        assert.deepEqual(media(f.disk[0].extra), []);
+        assert.deepEqual(f.acks, []);
+        if (event === 'online') await f.online();
+        if (event === 'picker') {
+            assert.equal(await requestedComic(f), null);
+            assert.match(f.warnings.at(-1), /尚未保存/);
+            assert.deepEqual(f.acks, []);
+            assert.deepEqual(media(f.message.extra), [url]);
+            assert.equal(f.message.extra.storyDirector.dismissedUrls, undefined);
+        }
+        if (event !== 'reload') await reviseR4(f, false);
+        await f.reload();
+        assert.deepEqual(f.deleted, []);
+        assert.deepEqual(f.dismissals, []);
+        assert.deepEqual(f.acks, ['sdj-1']);
+        for (const extra of [f.disk[0].extra, active(f.disk[0])]) {
+            assert.deepEqual(media(extra), [url]);
+            assert.equal(extra.storyDirector.dismissedUrls, undefined);
+        }
+    });
+}
+
+test('Round 5 dismissal read overtaken by a newer save merges into the latest disk', async () => {
+    const { a, b } = await twoWindowsR4();
+    a.paused = true;
+    await a.remove({ server: true });
+    const read = b.app.api.savedChat;
+    const gate = Promise.withResolvers();
+    let captured = false;
+    b.app.api.savedChat = async (...args) => {
+        const snapshot = await read(...args);
+        captured = true;
+        await gate.promise;
+        return snapshot;
+    };
+    const noSave = forbidHostSave(b);
+    await b.online();
+    assert.ok(captured);
+    a.disk.push({ mes: 'New', extra: {} });
+    a.disk[0].extra.media.push(unrelated);
+    gate.resolve();
+    await settle();
+    noSave();
+    assert.equal(b.writes.length, 1);
+    assert.equal(a.disk.at(-1).mes, 'New');
+    assert.deepEqual(media(a.disk[0].extra), [unrelated.url]);
+    assert.deepEqual(media(active(a.disk[0])), []);
+    assert.deepEqual(a.dismissals, []);
+});
+
+for (const stale of [false, true]) {
+    test('Round 5 header-only edit stale=' + stale, async () => {
+        const { a, b } = await twoWindowsR4();
+        b.header = { integrity: 'same', variables: { flag: 'new', n: 1 } };
+        b.ctx.chatMetadata = { variables: { n: 1, flag: stale ? 'old' : 'new' }, integrity: 'same' };
+        a.paused = true;
+        await a.remove({ server: true });
+        const noSave = forbidHostSave(b);
+        await b.online();
+        noSave();
+        assert.equal(b.header.variables.flag, 'new');
+        assert.deepEqual(media(a.disk[0].extra), []);
+        assert.deepEqual(a.dismissals, []);
+        assert.equal(b.warnings.length, Number(stale));
+    });
+}
+
+for (const field of ['audio', 'swipe', 'header', 'metadata']) {
+    for (const phase of ['submit', 'finish']) {
+        test('Concurrent ' + field + ' change during ' + phase, async () => {
+            const { b } = await twoWindowsR4();
+            b.submissions.length = 10;
+            b.header = { variables: { n: 1 } };
+            b.ctx.chatMetadata = copy(b.header);
+            const noSave = forbidHostSave(b);
+            const release = phase === 'finish' && await holdResult(b);
+            const target = b.disk[0];
+            if (field === 'audio') target.extra.media.push(unrelated);
+            if (field === 'header') b.header.variables.n++;
+            if (field === 'metadata') target.extra.unrelated = 'new';
+            if (field === 'swipe') {
+                target.swipes.push('New');
+                target.swipe_info.push({ extra: { note: 1 } });
+            }
+            const before = copy(b.disk);
+            const header = copy(b.header);
+            if (release) {
+                await release();
+                assert.deepEqual(b.acks, ['sdj-11']);
+                assert.deepEqual(b.disk[0].extra.media.slice(0, -1), before[0].extra.media);
+                assert.deepEqual(b.disk[0].swipes, before[0].swipes);
+                assert.deepEqual(b.disk[0].swipe_info[2], before[0].swipe_info[2]);
+                assert.equal(b.disk[0].extra.unrelated, before[0].extra.unrelated);
+            } else {
+                await b.generate();
+                assert.deepEqual(b.disk, before);
+                assert.match(b.warnings.at(-1), /刷新/);
+                assert.equal(b.writes.length, 0);
+                assert.ok(!b.requests.includes('submitComic'));
+            }
+            assert.deepEqual(b.header, header);
+            noSave();
+        });
+    }
+}
+
+for (const status of [undefined, 404, 405]) {
+    test('Legacy guarded saves and conflict detection with patch status ' + status, async () => {
+        const f = fixture({ legacyServer: !status });
+        if (status) f.app.api.patchChat = async () => { throw new ApiError('missing', null, status); };
+        f.header = { variables: { n: 1, key: 'ok' } };
+        f.ctx.chatMetadata = { variables: { key: 'ok', n: 1 } };
+        await f.generate();
+        assert.deepEqual(f.acks, ['sdj-1']);
+        assert.equal(f.writes.length, 2);
+        const release = await holdResult(f);
+        assert.equal(f.writes.length, 2);
+        const noSave = forbidHostSave(f);
+        if (status === 404) f.header.variables.n++;
+        else f.disk.push({ mes: 'Changed' });
+        const before = copy(f.disk);
+        await release();
+        noSave();
+        assert.match(f.warnings.at(-1), /刷新/);
+        assert.deepEqual(f.acks, ['sdj-1']);
+        assert.deepEqual(f.disk, before);
+    });
+}
+
+test('A missing patch route cannot authorize a fallback using a stale preflight read', async () => {
+    const f = fixture();
+    const noSave = forbidHostSave(f);
+    f.app.api.patchChat = async () => {
+        f.disk[0].mes = 'Changed';
+        throw new ApiError('missing', null, 404);
+    };
+    await f.generate();
+    noSave();
+    assert.equal(f.disk[0].mes, 'Changed');
+    assert.equal(f.submissions.length, 0);
+    assert.match(f.warnings.at(-1), /刷新/);
+});
+
+test('Legacy dismissal refuses stale variables and acknowledges a clean disk without saving', async () => {
+    const f = await pausedRemoval();
+    delete f.app.api.patchChat;
+    f.header = { variables: { n: 2 } };
+    f.ctx.chatMetadata = { variables: { n: 1 } };
+    const noSave = forbidHostSave(f);
+    await f.online();
+    assert.equal(f.dismissalAcks.length, 0);
+    assert.equal(media(f.disk[0].extra).length, 1);
+    assert.ok(f.warnings.some(text => /刷新/.test(text)));
+    for (const extra of [f.disk[0].extra, active(f.disk[0])]) extra.media = [];
+    await f.online();
+    assert.equal(f.dismissalAcks.length, 1);
+    noSave();
+});
+
+for (const status of [404, 409, 503]) {
+    test('Resource error ' + status + ' cannot trigger a legacy bind', async () => {
+        const f = fixture();
+        f.app.api.patchChat = async () => { throw new ApiError('failed', null, status, 'chat_not_found'); };
+        await f.generate();
+        assert.equal(f.writes.length, 0);
+        assert.equal(f.submissions.length, 0);
+    });
+}
+
+for (const state of ['unknown', 'missing', 'unreadable', 'pending']) {
+    test('Source with ' + state + ' persistence never becomes a deletion', async () => {
+        const f = fixture();
+        f.dropAck = true;
+        await f.generate();
+        const [url] = media(f.message.extra);
+        const before = f.attempts;
+        if (state === 'missing') f.disk = [];
+        else if (state === 'unreadable') f.app.api.savedChat = async () => { throw new ApiError('failed', null, 404); };
+        else {
+            for (const extra of [f.disk[0].extra, active(f.disk[0])]) {
+                extra.media = [];
+                delete extra.storyDirector.attachedUrls;
+                if (state === 'unknown') extra.storyDirector = { messageUid: 'fixture-uid' };
+            }
+            if (state === 'unknown') f.app.api.pending = async () => ({ jobs: [] });
+        }
+        assert.equal(await requestedComic(f), null);
+        assert.ok(f.warnings.length);
+        assert.deepEqual(media(f.message.extra), [url]);
+        assert.equal(f.message.extra.storyDirector.dismissedUrls, undefined);
+        assert.deepEqual(f.dismissals, []);
+        assert.equal(f.attempts, before);
+    });
+}
+
+test('A skipped bind can retry without treating its local swipe identity as a remote edit', async () => {
+    const f = fixture();
+    f.skipSave = 1;
+    await f.generate();
+    assert.equal(f.submissions.length, 0);
+    assert.equal(f.attempts, 0);
+    await f.generate();
+    assert.deepEqual(f.acks, ['sdj-1']);
+    assert.equal(media(active(f.disk[0])).length, 1);
+});
+
+test('A brand-new legacy chat must persist its binding before the first post', async () => {
+    const f = fixture({ legacyServer: true });
+    f.disk = [];
+    await f.generate();
+    assert.deepEqual(f.acks, ['sdj-1']);
+    assert.equal(f.writes.length, 2);
+    assert.equal(f.disk[0].extra.storyDirector.messageUid, 'fixture-uid');
+});
+
+test('Selecting an old image changes only local selection before the video post', async () => {
+    const f = await gallery([2, 1, 3], true);
+    await f.app.choosePanel(row);
+    f.picker.choose(f.picker.comics[0]);
+    await settle();
+    const noSave = forbidHostSave(f);
+    const requests = f.requests.length;
+    await f.generate({ video: { comicId: 'sdc-2' } });
+    noSave();
+    const trace = f.requests.slice(requests);
+    assert.ok(trace.includes('submitVideo'));
+    assert.ok(trace.indexOf('submitVideo') < trace.indexOf('patchChat'));
+    assert.ok(media(f.disk[0].extra).some(url => url.endsWith('.mp4')));
+});
+
+test('A stale first binding never writes or submits when only another message changed', async () => {
+    const f = fixture();
+    f.disk.push({ mes: 'Additional' });
+    await f.generate();
+    assert.deepEqual(f.writes, []);
+    assert.deepEqual(f.submissions, []);
+    assert.match(f.warnings.at(-1), /刷新/);
+});
+
+test('An authoritative dismissal arriving during generation prevents resurrection', async () => {
+    const f = fixture();
+    const release = await holdResult(f);
+    const url = '/user/images/story-director/sdc-1/strip.png';
+    f.dismissals.push({ binding: binding.mediaBinding(f.ctx, f.message), url });
+    const before = copy(f.disk);
+    await release();
+    assert.deepEqual(f.disk, before);
+    assert.deepEqual(media(f.message.extra), []);
+    assert.deepEqual(f.acks, []);
+    assert.equal(f.writes.length, 1);
+});
+
+test('A rejected patch never falls back to a whole-chat attachment save', async () => {
+    const f = fixture();
+    const release = await holdResult(f);
+    f.app.api.patchChat = async () => { throw new ApiError('conflict', null, 409); };
+    const noSave = forbidHostSave(f);
+    await release();
+    noSave();
+    assert.deepEqual(f.acks, []);
+    assert.deepEqual(media(f.disk[0].extra), []);
+    assert.equal(media(f.message.extra).length, 1);
+    assert.match(f.warnings.at(-1), /刷新/);
+});
+
+for (const legacyServer of [false, true]) {
+    test('A swipe keeps its own attachments and metadata on delivery, legacy=' + legacyServer, async () => {
+        const f = fixture({ legacyServer });
+        Object.assign(active(f.message), { media: [unrelated], other: 'kept' });
+        f.disk = copy(f.ctx.chat);
+        await f.generate();
+        assert.deepEqual(f.acks, ['sdj-1']);
+        for (const message of [f.message, f.disk[0]]) {
+            assert.equal(active(message).other, 'kept');
+            assert.ok(media(active(message)).includes(unrelated.url));
+            assert.ok(!media(message.extra).includes(unrelated.url));
+            assert.deepEqual(message.swipes, ['Forest', 'Garden']);
+        }
+    });
+}
+
+test('An edit during manifest lookup blocks a reroll before submission', async () => {
+    const { b } = await twoWindowsR4();
+    b.app.api.comic = async comicId => {
+        b.disk[0].mes = 'Changed';
+        return { comicId, ...binding.defaults };
+    };
+    await b.generate({ panel: 1 });
+    assert.equal(b.disk[0].mes, 'Changed');
+    assert.deepEqual(b.writes, []);
+    assert.deepEqual(b.submissions, []);
+    assert.match(b.warnings.at(-1), /刷新/);
 });

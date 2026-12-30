@@ -3,7 +3,8 @@ import { IMAGE_OVERSWIPE, SCROLL_BEHAVIOR } from '../../../constants.js';
 import { api, ApiError, chinese } from './api.js';
 import {
     attachmentState, attachResult, branchRecord, comicRequest, createBinding, defaults,
-    galleryComics, isGeneratedUrl, locate, matchesRemovalChat, mediaBinding, pickComic, sameTarget, syncDeletedMedia,
+    galleryComics, isGeneratedUrl, locate, matchesRemovalChat, mediaBinding, pickComic,
+    sameJson, sameTarget, syncArtwork, syncDeletedMedia,
 } from './binding.js';
 import { createProgress, decorate, mountControls, openComicPicker, openStudio, showIssue } from './ui.js';
 import { fallbackCapabilities, mediaInlined, reconcile, turnOffInlining, validCapabilities } from './config.js';
@@ -17,6 +18,7 @@ for (const key of [...Object.keys(defaults), 'previousOverswipe', 'resumeOnEnabl
 }
 const tasks = new Map();
 const reported = new Map();
+const selections = new WeakMap();
 let config = fallbackCapabilities;
 reconcile(settings, config);
 let session = new AbortController();
@@ -239,8 +241,11 @@ async function choosePanel(row) {
             const comics = galleryComics(message);
             if (comics.length < 2) return;
             const dialog = openComicPicker(comics, choice => {
-                if (!current() || !pickComic(message, choice.stripUrl)) return;
+                if (!current()) return;
+                const before = structuredClone(message);
+                if (!pickComic(message, choice.stripUrl)) return;
                 syncMesToSwipe(Number(row.getAttribute('mesid')));
+                selections.set(message, { before, after: structuredClone(message) });
                 renderRows();
                 choosePanel(row);
             });
@@ -271,13 +276,23 @@ async function readSavedChat(ctx, binding, signal) {
     }
     // The chat file can start with a header that ST removes from ctx.chat.
     const first = chat[0];
-    return first && Object.hasOwn(first, 'chat_metadata') && !Object.hasOwn(first, 'mes') ? chat.slice(1) : chat;
+    const header = first && Object.hasOwn(first, 'chat_metadata') && !Object.hasOwn(first, 'mes') ? first : null;
+    if (header && (!header.chat_metadata || typeof header.chat_metadata !== 'object' || Array.isArray(header.chat_metadata))) {
+        throw new Error('Invalid chat metadata');
+    }
+    return { header, messages: header ? chat.slice(1) : chat };
 }
 
-// A dismissal can have been saved and acknowledged while this tab was offline.
-// One read covers all visible sources on reconnect. Never post a new dismissal
-// for an image that has already disappeared from the saved gallery.
-async function checkComicSources(messages, signal) {
+function sameHeader(ctx, { header }) {
+    return header?.chat_metadata == null || ctx.chatMetadata == null || sameJson(header.chat_metadata, ctx.chatMetadata);
+}
+
+// Pending artwork stays visible while a skipped save is retried. Keep this state
+// off the wire so a later native save cannot turn a failed write into a deletion.
+const unverified = new WeakMap();
+const resultUrl = job => job.kind === 'video' ? job.result?.videoUrl : job.result?.stripUrl;
+
+async function checkComicSources(messages, signal, recovering = false) {
     const ctx = context();
     const { chat, chatId, groupId } = ctx;
     const sources = [];
@@ -285,70 +300,201 @@ async function checkComicSources(messages, signal) {
         const comics = galleryComics(message);
         if (comics.length) sources.push({ message, comics, binding: mediaBinding(ctx, message) });
     }
-    if (!sources.length || !api.savedChat) return true;
+    if (!sources.length) return true;
     const current = () => !signal.aborted && !dismissalLoad && !dismissalUnavailable &&
         context().chat === chat && context().chatId === chatId && context().groupId === groupId;
-    let disk;
-    try {
-        disk = await readSavedChat(ctx, sources[0].binding, signal);
-    } catch (error) {
-        if (!current()) return false;
-        if (missingRoute(error)) return true;
-        toastr.warning('暂时无法核对聊天中的作品，请稍后重试。');
+    const unknown = () => {
+        if (current()) toastr.warning('暂时无法核对聊天中的作品，请刷新聊天后重试。');
         return false;
-    }
+    };
+    let disk;
+    try { disk = await readSavedChat(ctx, sources[0].binding, signal); }
+    catch { return unknown(); }
     if (!current()) return false;
-    let stale;
+    let stale, unsaved, pendingJobs;
     for (const { message, binding, comics } of sources) {
-        const target = removalTarget(ctx, binding);
-        if (target?.message !== message) return false;
-        const saved = removalTarget({ ...ctx, chat: disk }, binding);
-        if (!saved) {
-            stale ??= message;
-            continue;
+        if (removalTarget(ctx, binding)?.message !== message) return false;
+        const saved = removalTarget({ ...ctx, chat: disk.messages }, binding)?.message;
+        if (!saved) return unknown();
+        const { media, storyDirector: info } = saved.extra;
+        if (media != null && !Array.isArray(media)) return unknown();
+        const removed = [];
+        for (const { stripUrl: url } of comics) {
+            if (info.dismissedUrls?.includes(url)) removed.push({ url });
+            else if (media?.some(item => item?.url === url)) continue;
+            else if (info.attachedUrls?.includes(url)) removed.push({ url });
+            else if (unverified.get(message)?.has(url)) unsaved = true;
+            else {
+                // Legacy history is evidence only after excluding a still-pending first save.
+                try { pendingJobs ??= (await api.pending(chatId, signal)).jobs; }
+                catch { return unknown(); }
+                if (!current() || removalTarget(context(), binding)?.message !== message) return false;
+                if (!Array.isArray(pendingJobs)) return unknown();
+                if (pendingJobs.some(job => !job.acked && resultUrl(job) === url && locate(ctx, job.binding)?.message === message)) {
+                    unsaved = true;
+                } else if (info.stripUrl === url || info.comics?.some(c => c?.stripUrl === url)) {
+                    removed.push({ url });
+                } else {
+                    // A bare ID might belong to a different image on the same message.
+                    let prior;
+                    for (const id of info.jobIds ?? []) {
+                        if (!validJobId(id) || !message.extra.storyDirector.jobIds?.includes(id)) continue;
+                        let job;
+                        try { job = await api.job(id, signal); } catch { return unknown(); }
+                        if (!current() || removalTarget(context(), binding)?.message !== message) return false;
+                        if (job.jobId === id && job.acked && resultUrl(job) === url && locate(ctx, job.binding)?.message === message) {
+                            prior = true;
+                            break;
+                        }
+                    }
+                    if (!prior) return unknown();
+                    removed.push({ url });
+                }
+            }
         }
-        const urls = new Set(galleryComics(saved.message).map(comic => comic.stripUrl));
-        const pending = comics.filter(comic => !urls.has(comic.stripUrl)).map(comic => ({ url: comic.stripUrl }));
-        if (!pending.length) continue;
-        stale ??= message;
-        if (syncDeletedMedia(message, undefined, { pending })) redrawGallery(ctx, message);
+        if (removed.length && syncDeletedMedia(message, undefined, { pending: removed })) {
+            stale ??= message;
+            redrawGallery(ctx, message);
+        }
     }
     if (stale) {
         warnStale(stale);
         renderRows();
+        return false;
     }
-    return !stale;
+    if (unsaved && !recovering) {
+        toastr.warning('作品尚未保存，请保留此页面，等待重新挂载后再操作。');
+        return false;
+    }
+    return true;
 }
 
-// ST can resolve a skipped or failed save without a result or a success event.
-// Verify the original chat on disk, including the attachment on recovery retries.
-async function saveVerified(ctx, binding, message, signal, { check, readOnly, resolve = locate } = {}) {
-    const { groupId } = ctx;
-    const current = () => !signal.aborted && context().groupId === groupId && resolve(context(), binding)?.message === message;
-    if (!current() || (!readOnly && !ctx.saveChat)) return false;
-    let timer;
+// Only an absent endpoint permits a legacy whole-chat save. A missing chat
+// or job on a patch-capable server is a resource error.
+async function patchOrSave(ctx, body, signal, current, guard, message) {
+    if (api.patchChat) {
+        try {
+            const reply = await api.patchChat(body, signal, ctx.groupId);
+            return reply?.ok === true ? reply.status : false;
+        } catch (error) {
+            // A dropped response can still mean the server wrote the patch.
+            if (error.status === 0 && api.savedChat) return 'verify';
+            if (!missingRoute(error) || ['chat_not_found', 'not_found'].includes(error.code)) throw error;
+        }
+    }
+    if (!current() || !ctx.saveChat || !api.savedChat) return false;
+    const disk = await readSavedChat(ctx, body.binding, signal);
+    if (!current()) return false;
+    const action = guard(disk);
+    if (action === 'clean') return 'clean';
+    if (!sameHeader(context(), disk) || !action) {
+        warnStale(message);
+        return false;
+    }
+    return await ctx.saveChat() !== false && 'saved';
+}
+
+// Verify the live target again after every asynchronous boundary, including
+// silent failures and lost responses. A retry can be entirely read-only.
+async function saveVerified(ctx, binding, message, signal, { check, patch, guard, resolve = locate, valid = () => true } = {}) {
+    const { groupId, chat } = ctx;
+    let timer, expired = false;
+    const current = () => !expired && !signal.aborted && context().groupId === groupId && context().chat === chat &&
+        resolve(context(), binding)?.message === message && valid();
+    if (!current()) return false;
     try {
-        const timeout = new Promise(resolve => { timer = setTimeout(() => resolve(false), 60000); });
-        if (!readOnly && await Promise.race([ctx.saveChat(), timeout]) === false) return false;
-        if (!current()) return false;
-        const chat = await Promise.race([readSavedChat(ctx, binding, signal), timeout]);
-        if (!Array.isArray(chat) || !current()) return false;
-        const saved = resolve({ ...ctx, chat }, binding)?.message;
+        const timeout = new Promise(resolve => {
+            timer = setTimeout(() => { expired = true; resolve(false); }, 60000);
+        });
+        if (patch) {
+            const result = await Promise.race([patchOrSave(ctx, patch, signal, current, guard, message), timeout]);
+            if (!result || !current()) return false;
+            if (patch.op === 'attach' && result === 'dismissed') return 'dismissed';
+            if (result === 'clean') return true;
+            if (!api.savedChat) return ['bound', 'already_bound', 'attached', 'already_attached'].includes(result);
+        }
+        const disk = await Promise.race([readSavedChat(ctx, binding, signal), timeout]);
+        if (!disk || !current()) return false;
+        const saved = resolve({ ...ctx, chat: disk.messages }, binding)?.message;
         if (!saved) return false;
-        const matches = extra => {
-            const info = extra?.storyDirector;
-            if (info?.messageUid !== binding.messageUid) return false;
-            return !check || check(extra);
-        };
+        if (patch?.op === 'bind' && (!sameHeader(context(), disk) || !sameJson(chat, disk.messages))) {
+            warnStale(message);
+            return false;
+        }
+        const matches = extra => extra?.storyDirector?.messageUid === binding.messageUid && (!check || check(extra));
         const swipe = saved.swipe_info?.[saved.swipe_id ?? 0];
         if (message.swipe_info?.[message.swipe_id ?? 0] && !swipe) return false;
-        return matches(message.extra) && matches(saved.extra) && (!swipe || matches(swipe.extra));
+        if (!matches(message.extra) || !matches(saved.extra) || (swipe && !matches(swipe.extra))) return false;
+        if (patch?.op === 'dismiss') {
+            // The host may leave the old gallery cursor after splicing an item.
+            for (const [local, remote] of [[message.extra, saved.extra],
+                [message.swipe_info?.[binding.swipeId]?.extra, swipe?.extra]]) {
+                if (local && remote && sameJson(local.media, remote.media)) local.media_index = remote.media_index;
+            }
+        }
+        return true;
     } catch (error) {
-        if (!signal.aborted) console.warn('[story-director] Chat save verification failed', error?.name);
+        if (!signal.aborted && error.status === 409) warnStale(message);
         return false;
     } finally {
         clearTimeout(timer);
     }
+}
+
+async function ensureBinding(ctx, binding, message, signal) {
+    const { chat, groupId } = ctx;
+    const current = () => !signal.aborted && context().chat === chat && context().groupId === groupId &&
+        !writeBlocked(context()) && locate(context(), binding)?.message === message;
+    const disk = api.savedChat && await readSavedChat(ctx, binding, signal);
+    if (!current()) return false;
+    const { messageIndex, swipeId, messageUid } = binding;
+    const info = message.extra.storyDirector;
+    const saved = disk?.messages[messageIndex];
+    const empty = disk && !disk.header && !disk.messages.length;
+    if (disk && !empty && (!sameHeader(context(), disk) || disk.messages.length !== chat.length)) {
+        warnStale(message);
+        return false;
+    }
+    if (saved?.extra?.storyDirector?.messageUid === messageUid) {
+        // A manual selection in a legacy gallery is local UI state. Compare its
+        // entire pre-selection message and reject any subsequent change.
+        const selection = selections.get(message);
+        const baseline = selection && sameJson(message, selection.after) ? chat.with(messageIndex, selection.before) : chat;
+        if ((sameJson(chat, disk.messages) || (baseline !== chat && sameJson(baseline, disk.messages))) &&
+            removalTarget({ ...ctx, chat: disk.messages }, binding)?.index === messageIndex) return true;
+        warnStale(message);
+        return false;
+    }
+    // Only the freshly allocated identity may differ before a bind.
+    const fields = { messageUid, sourceDate: message.send_date == null ? null : String(message.send_date), sourceSwipeId: swipeId };
+    if (empty && !sameJson(info, fields)) return false;
+    if (saved) {
+        const expected = structuredClone(saved);
+        expected.extra ??= {};
+        if (expected.extra.storyDirector || !sameJson(info, fields)) {
+            warnStale(message);
+            return false;
+        }
+        expected.extra.storyDirector = fields;
+        const snapshot = expected.swipe_info?.[swipeId];
+        if (snapshot && !snapshot.extra?.storyDirector && sameJson(message.swipe_info?.[swipeId]?.extra?.storyDirector, fields)) {
+            (snapshot.extra ??= {}).storyDirector = fields;
+        }
+        if (!sameJson(chat, disk.messages.with(messageIndex, expected))) {
+            warnStale(message);
+            return false;
+        }
+    }
+    const swipe = message.swipe_info?.[swipeId];
+    if (swipe) {
+        swipe.extra ??= {};
+        if (swipe.extra.storyDirector && swipe.extra.storyDirector.messageUid !== messageUid) return false;
+        Object.assign(swipe.extra.storyDirector ??= {}, fields);
+    }
+    const patch = { op: 'bind', binding, expected: { mes: message.mes, send_date: fields.sourceDate } };
+    const after = empty ? structuredClone(chat) : disk?.messages.with(messageIndex, structuredClone(message));
+    return saveVerified(ctx, binding, message, signal, { patch, valid: current, guard: latest =>
+        disk && sameJson(latest, disk) && sameJson(chat, after) });
 }
 
 async function submit(binding, options) {
@@ -386,22 +532,21 @@ async function submit(binding, options) {
                 galleryComic(removalTarget(context(), binding)?.message)?.comicId !== comicId) return;
         }
         if (!panel && !video && !target.message.mes?.trim()) return toastr.warning('这一楼还没有可画的文字。');
-        // Persist the UID before posting: a reload during generation must be recoverable.
+        let style = settings;
+        if (panel) {
+            const original = view?.settings ?? await api.comic(comicId, signal);
+            style = { ...settings, layout: original.layout ?? '3panel', style: original.style };
+        }
+        // Check freshness after all potentially slow manifest and health requests.
+        if (signal.aborted || (view && !view.dialog.open) || ((panel || video) && (dismissalLoad || dismissalUnavailable))) return;
         if (writeBlocked(context())) return;
-        syncMesToSwipe(target.index);
-        if (!await saveVerified(context(), binding, target.message, signal)) {
-            if (!signal.aborted) {
-                toastr.warning(context().t`Chat could not be saved`);
+        binding = { ...binding, messageIndex: target.index };
+        if (!await ensureBinding(context(), binding, target.message, signal).catch(() => false)) {
+            if (!signal.aborted && !staleChat(context())) {
+                toastr.warning('无法核对已保存的聊天，请刷新后重试。');
                 scheduleRecovery();
             }
             return;
-        }
-        if ((panel || video) && (dismissalLoad || dismissalUnavailable)) return;
-        let style = settings;
-        if (panel) {
-            if (galleryComic(locate(context(), binding)?.message)?.comicId !== comicId) return;
-            const original = view?.settings ?? await api.comic(comicId, signal);
-            style = { ...settings, layout: original.layout ?? '3panel', style: original.style };
         }
         const ctx = context();
         const current = locate(ctx, binding);
@@ -478,8 +623,9 @@ async function finish(task) {
     if (dismissalLoad) await dismissalLoad;
     if (signal.aborted || dismissalLoad || dismissalUnavailable || pendingRemovals().some(item => matchesRemoval(job, item))) return;
     const ctx = context();
-    // Attaching another completed job would also save the entire stale chat.
+    // Do not bypass a pending removal or a previous freshness conflict.
     if (writeBlocked(ctx)) return;
+    const before = structuredClone(locate(ctx, job.binding)?.message);
     const attached = attachResult(ctx, job);
     if (!attached) {
         toastr.info('作品已完成，回到原聊天和原分支后会自动挂载。');
@@ -492,17 +638,38 @@ async function finish(task) {
             scheduleRecovery();
             return;
         }
-    } else syncMesToSwipe(index);
+    } else {
+        syncArtwork(message, before, () => syncMesToSwipe(index));
+    }
     const row = rowFor(index);
     if (row && added) ctx.appendMediaToMessage(message, jQuery(row), SCROLL_BEHAVIOR.KEEP);
-    const url = job.kind === 'video' ? job.result.videoUrl : job.result.stripUrl;
+    const url = resultUrl(job);
     const check = extra => attachmentState(extra, job) === (deleted ? 'deleted' : 'attached') &&
         extra.storyDirector.attachedUrls?.includes(url) && (!deleted || extra.storyDirector.dismissedUrls?.includes(url));
     // An already persisted result may only be waiting for its job ACK.
-    const verified = !added && await saveVerified(ctx, job.binding, message, signal, { check, readOnly: true });
+    const pending = unverified.get(message) ?? new Map();
+    if (!deleted && !pending.has(url)) {
+        pending.set(url, { before, after: structuredClone(message) });
+        unverified.set(message, pending);
+    }
+    let verified = !added && await saveVerified(ctx, job.binding, message, signal, { check });
     if (!verified && writeBlocked(ctx)) return;
-    if (!verified && (deleted || !await saveVerified(ctx, job.binding, message, signal, { check }))) {
-        if (!signal.aborted) scheduleRecovery();
+    if (!verified && !deleted) {
+        const change = pending.get(url);
+        verified = await saveVerified(ctx, job.binding, message, signal, {
+            check, patch: { op: 'attach', jobId: job.jobId, binding: job.binding },
+            valid: () => !writeBlocked(context()) && check(message.extra),
+            guard: disk => sameJson(message, change.after) && sameJson(disk.messages, ctx.chat.with(index, change.before)),
+        });
+    }
+    if (!verified) {
+        if (!signal.aborted && !staleChat(ctx)) scheduleRecovery();
+        return;
+    }
+    pending.delete(url);
+    if (verified === 'dismissed') {
+        if (syncDeletedMedia(message, undefined, { pending: [{ url }] })) redrawGallery(ctx, message);
+        warnStale(message);
         return;
     }
 
@@ -703,8 +870,7 @@ function removalTarget(ctx, binding) {
 }
 
 function matchesRemoval(job, entry) {
-    const url = job.kind === 'video' ? job.result?.videoUrl : job.result?.stripUrl;
-    return entry.url === url && (!entry.jobIds.length || entry.jobIds.includes(job.jobId)) && sameTarget(entry, job.binding);
+    return entry.url === resultUrl(job) && (!entry.jobIds.length || entry.jobIds.includes(job.jobId)) && sameTarget(entry, job.binding);
 }
 
 function removalSaved(extra, message, entries) {
@@ -767,11 +933,11 @@ async function checkRemovals(entries, check, attempt, readOnly) {
     try {
         const disk = await readSavedChat(ctx, binding, signal);
         if (!current()) return;
-        const persisted = removalTarget({ ...ctx, chat: disk }, binding);
+        const persisted = removalTarget({ ...ctx, chat: disk.messages }, binding);
         // Both copies may already be gone. ACK that outcome even on a stale
         // page, without letting job recovery write the stale chat afterwards.
         saved = Boolean(persisted && removedOnDisk(persisted.message, entries));
-        canRecover = Boolean(persisted && matchesRemovalChat(chat, disk, persisted.index, entries));
+        canRecover = Boolean(persisted && matchesRemovalChat(chat, disk.messages, persisted.index, entries));
         if (!canRecover) {
             warnStale(message);
             if (!saved) {
@@ -779,9 +945,20 @@ async function checkRemovals(entries, check, attempt, readOnly) {
                 return;
             }
         } else if (!saved && !readOnly) {
+            const patch = { op: 'dismiss', binding: mediaBinding(ctx, message), urls: entries.map(e => e.url) };
             saved = await saveVerified(ctx, binding, message, signal, {
-                check: extra => removalSaved(extra, message, entries), resolve: removalTarget,
+                patch, valid: current, resolve: removalTarget,
+                guard: latest => {
+                    const target = removalTarget({ ...ctx, chat: latest.messages }, binding);
+                    if (target && removedOnDisk(target.message, entries)) return 'clean';
+                    return sameHeader(context(), disk) && target && matchesRemovalChat(chat, latest.messages, target.index, entries);
+                },
+                check: extra => removalSaved(extra, message, entries),
             });
+        }
+        if (!sameHeader(context(), disk)) {
+            warnStale(message);
+            canRecover = false;
         }
     } catch {
         // An unavailable or malformed chat read cannot authorize a write or ACK.
@@ -958,7 +1135,7 @@ function refreshChat(reconnect = false) {
         renderRows();
         if (dismissalUnavailable) scheduleRecovery();
         else {
-            if (reconnect === true) checks.push(checkComicSources(chat, signal));
+            if (reconnect === true) checks.push(checkComicSources(chat, signal, true));
             recover(undefined, checks);
         }
     });

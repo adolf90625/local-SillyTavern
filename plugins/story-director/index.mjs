@@ -1,5 +1,6 @@
 import { capabilities, dismissalChat, RequestError } from './contract.mjs';
 import { MediaStore } from './media-store.mjs';
+import { patchChat } from './chat-store.mjs';
 import { Jobs } from './jobs.mjs';
 
 export const info = Object.freeze({
@@ -25,9 +26,9 @@ export async function init(router, dependencies) {
                 const dirs = req.user?.directories;
                 if (!dirs?.root || !dirs.userImages || !dirs.files) throw new RequestError(401, 'unauthorized');
                 const store = new MediaStore(dirs);
-                const dismissal = path === '/dismissals' || path === '/dismissals/ack';
-                if (method === 'post' && !dismissal && status !== 202 && Object.keys(req.body ?? {}).length) throw new RequestError();
-                const independent = dismissal || path === '/capabilities' || path === '/comics/:comicId';
+                const independentPost = ['/dismissals', '/dismissals/ack', '/chat/patch'].includes(path);
+                if (method === 'post' && !independentPost && status !== 202 && Object.keys(req.body ?? {}).length) throw new RequestError();
+                const independent = independentPost || path === '/capabilities' || path === '/comics/:comicId';
                 const scan = path === '/health' || path === '/jobs' || status === 202 || path === '/gpu/release';
                 const records = independent ? undefined : jobs.recover(store, scan);
                 const value = await handler(store, req, records);
@@ -44,6 +45,7 @@ export async function init(router, dependencies) {
 
     route('get', '/health', (store, req) => jobs.status(store, req.query?.kind === 'video' ? 'video' : 'comic'));
     route('get', '/capabilities', () => capabilities);
+    route('post', '/chat/patch', (store, req) => patchChat(req.user.directories, store, req.body));
     route('get', '/dismissals', (store, req) => {
         const chatId = dismissalChat(req.query);
         return { dismissals: store.dismissals().filter(item => item.binding.chatId === chatId) };
