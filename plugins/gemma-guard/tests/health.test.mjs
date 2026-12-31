@@ -51,18 +51,68 @@ test('only a fixed GET may probe, concurrent polls share a request and private f
     }
 });
 
-test('recovery, storage faults and malformed health never advertise readiness', async t => {
+const recovering = { ledgerState: 'recovering', recoveryRequired: true };
+
+test('healthy ledgers preserve engine state and only accept fresh requests when idle', async t => {
     const { payload, probe } = await fixture(t);
-    for (const [field, value, expected] of [
-        ['recoveryRequired', true, 'recovering'], ['ledgerState', 'capacity', 'ledger-unavailable'],
-        ['draining', true, 'draining'], ['model', 'other', 'unconfirmed'], ['debug', 'x'.repeat(9000), 'unconfirmed'],
+    for (const ledger of [{ ledgerState: 'ready', recoveryRequired: false }, recovering]) {
+        for (const [state, loaded, reason] of [
+            ['online', true, null], ['busy', true, null], ['unloaded', false, null],
+            ['engine-offline', null, 'refused'], ['model-mismatch', true, null], ['unconfirmed', null, 'timeout'],
+        ]) {
+            const ready = state === 'online' || state === 'busy';
+            const acceptingRequests = state === 'online';
+            Object.assign(payload, ledger, { state, loaded, reason, ready, ok: ready, busy: state === 'busy',
+                model: ready ? MODEL : null, acceptingRequests });
+            const { code, data } = await probe();
+            assert.equal(code, 200);
+            assert.equal(data.state, state);
+            assert.equal(data.reason, reason);
+            assert.equal(data.ok, ready);
+            assert.equal(data.ready, ready);
+            assert.equal(data.acceptingRequests, acceptingRequests);
+            assert.equal(data.ledgerState, ledger.ledgerState);
+            assert.equal(data.recoveryRequired, ledger.recoveryRequired);
+        }
+    }
+});
+
+test('draining and ledger faults take priority over recovery and engine readiness', async t => {
+    const { payload, probe } = await fixture(t);
+    const original = { ...payload };
+    const faults = ['capacity', 'storage_unavailable', 'clock_unavailable', 'ledger_corrupt',
+        'commit_indeterminate', 'initialization_failed'];
+    for (const [flags, state, reason] of [
+        ...faults.map(ledgerState => [{ ledgerState, recoveryRequired: true }, 'ledger-unavailable', ledgerState]),
+        [{ storageAvailable: false, recoveryRequired: true }, 'ledger-unavailable', 'storage_unavailable'],
+        [{ ledgerState: 'initialization_failed', storageAvailable: false, recoveryRequired: true },
+            'ledger-unavailable', 'storage_unavailable'],
+        [{ draining: true }, 'draining', 'shutdown'],
+        [{ draining: true, ledgerState: 'capacity', storageAvailable: false }, 'draining', 'shutdown'],
     ]) {
-        const before = payload[field];
-        payload[field] = value;
-        const { data } = await probe();
-        assert.equal(data.state, expected);
+        Object.assign(payload, original, flags);
+        const { code, data } = await probe();
+        assert.equal(code, 200);
+        assert.equal(data.state, state);
+        assert.equal(data.reason, reason);
         assert.equal(data.ready, false);
         assert.equal(data.acceptingRequests, false);
-        payload[field] = before;
+    }
+});
+
+test('contradictory recovery flags and malformed or oversized probes fail closed', async t => {
+    const { payload, probe } = await fixture(t);
+    const original = { ...payload };
+    for (const overrides of [
+        { recoveryRequired: true }, { ledgerState: 'recovering' }, { model: 'other' },
+        { ...recovering, model: 'other' }, { ...recovering, acceptingRequests: false },
+        { ...recovering, debug: 'x'.repeat(9000) },
+    ]) {
+        Object.assign(payload, original, overrides);
+        const { code, data } = await probe();
+        assert.equal(code, 502);
+        assert.equal(data.state, 'unconfirmed');
+        assert.equal(data.ready, false);
+        assert.equal(data.acceptingRequests, false);
     }
 });

@@ -46,8 +46,7 @@ export function healthStatus(v, status) {
     if (v.draining) return { ...details, state: 'draining', reason: 'shutdown' };
     if (!v.storageAvailable || faults.has(v.ledgerState))
         return { ...details, state: 'ledger-unavailable', reason: v.storageAvailable ? v.ledgerState : 'storage_unavailable' };
-    if (v.ledgerState === 'recovering' || v.recoveryRequired)
-        return { ...details, state: 'recovering', reason: 'recovering' };
+    if (v.recoveryRequired !== (v.ledgerState === 'recovering')) return { ...details, ...unknown };
     if (v.ready && v.loaded === true && v.model === MODEL && v.reason === null &&
         v.state === (v.busy ? 'busy' : 'online') && v.acceptingRequests === !v.busy)
         return { ...details, state: v.state, acceptingRequests: v.acceptingRequests };

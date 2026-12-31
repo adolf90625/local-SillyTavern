@@ -28,8 +28,7 @@ function project(v) {
         (v.proxyBusy && !v.busy) || v.ok !== v.ready ||
         (!faults.has(v.ledgerState) && !['ready', 'recovering'].includes(v.ledgerState))) return unavailable(502);
 
-    // The proxy quarantines old IDs but can still advertise online for fresh IDs.
-    // The Tavern route waits out the entire recovery window, even with an idle model.
+    // Recovery quarantines old operation IDs. Engine readiness still governs fresh requests.
     let state = v.state, reason = null;
     if (v.draining) {
         state = 'draining';
@@ -37,9 +36,8 @@ function project(v) {
     } else if (faults.has(v.ledgerState) || !v.storageAvailable) {
         state = 'ledger-unavailable';
         reason = v.storageAvailable ? v.ledgerState : 'storage_unavailable';
-    } else if (v.recoveryRequired || v.ledgerState === 'recovering') {
-        state = 'recovering';
-        reason = 'recovering';
+    } else if (v.recoveryRequired !== (v.ledgerState === 'recovering')) {
+        return unavailable(502);
     } else if (v.ready) {
         if (v.loaded !== true || v.model !== model || state !== (v.busy ? 'busy' : 'online') ||
             v.reason !== null || v.acceptingRequests === v.busy) return unavailable(502);

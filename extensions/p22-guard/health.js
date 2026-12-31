@@ -24,7 +24,7 @@ const labels = Object.freeze({
     checking: '守护 18098 · 正在核验 Gemma4 连接…',
     online: '守护 18098 · Gemma4 在线',
     busy: '守护 18098 · 正在处理请求，请等待本轮结束。',
-    recovering: '守护 18098 · 去重账本正在恢复，本页暂停发送。请等待恢复窗口结束（约 10 分钟）。',
+    recovering: '守护 18098 · 去重账本正在恢复，等待确认连接状态。',
     'ledger-unavailable': '守护 18098 · 去重账本不可用，已暂停发送。请检查账本状态，勿重复提交。',
     draining: '守护 18098 · 正在安全关闭，等待当前回复完成，已暂停新请求。',
     'proxy-offline': '无法连接本地守护 18098，请检查守护服务。',
@@ -43,6 +43,8 @@ const ledgerLabels = Object.freeze({
 });
 
 export function statusMessage(snapshot) {
+    if (snapshot.state === 'online' && snapshot.ledgerState === 'recovering')
+        return labels.online + '（旧请求隔离中）';
     if (snapshot.state === 'ledger-unavailable' && Object.hasOwn(ledgerLabels, snapshot.reason))
         return ledgerLabels[snapshot.reason];
     return Object.hasOwn(labels, snapshot.state) ? labels[snapshot.state] : labels.unconfirmed;
@@ -107,10 +109,11 @@ function install() {
         if (!snapshot.ready) return;
         const status = coverage();
         if (status !== snapshot.coverage) snapshot = Object.freeze({ ...snapshot, coverage: status });
-        const text = labels[snapshot.state] + ' · ' + coverageLabels[status];
+        const text = statusMessage(snapshot) + ' · ' + coverageLabels[status];
         if (badge.textContent !== text) badge.textContent = text;
         badge.dataset.coverage = status;
-        const limited = !snapshot.acceptingRequests || (status !== 'protected' && status !== 'recent');
+        const limited = snapshot.ledgerState === 'recovering' || !snapshot.acceptingRequests ||
+            (status !== 'protected' && status !== 'recent');
         const unavailable = status==='unattached' || (status==='proxy-only' &&
             (!window.P22Guard?.enabled || getContext().groupId || !getContext().chatCompletionSettings?.stream_openai));
         warning.hidden = !unavailable && !snapshot.busy;
