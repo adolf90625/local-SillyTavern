@@ -18,7 +18,7 @@ if (Test-Path -LiteralPath "$StateDir\local-service.json") {
 } elseif (18120 -in $ports -and $env:ST_ROOT) {
     Add-Step 'local-service.ps1' @('-Mode','stop')
 }
-if (Test-Path -LiteralPath "$StateDir\strata\current.json") {
+if ((Test-Path -LiteralPath "$StateDir\strata\loading.json") -or (Test-Path -LiteralPath "$StateDir\strata\current.json")) {
     $managed = & "$PSScriptRoot\..\strata\manage.ps1" stop -DryRun
     if ($managed -isnot [string] -or $managed -cnotmatch '^[a-f0-9]{32}$') { throw 'Invalid Strata plan.' }
     Add-Step '..\strata\manage.ps1' @('-Action','stop','-ExpectedRun',$managed)

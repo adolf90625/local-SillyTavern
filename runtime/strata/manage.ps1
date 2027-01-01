@@ -17,6 +17,7 @@ $Python = Join-Path (Get-LocalSetting 'STRATA_HOME') 'terminal\current\python\py
 $StateDir = Get-LocalSetting 'ST_RUNTIME_DIR'
 $store = Join-Path $StateDir 'strata'
 $record = Join-Path $store 'current.json'
+$loading = Join-Path $store 'loading.json'
 $Route = $Route.ToLowerInvariant()
 if (!$Engine) { $Engine = if ($env:ST_TAVERN_ENGINE) { $env:ST_TAVERN_ENGINE } else { 'active' } }
 if ($Engine -cnotmatch '^(active|\d+\.\d+\.\d+)$') { throw 'Invalid engine preference.' }
@@ -70,6 +71,44 @@ function Request-Exit($Run) {
     [IO.File]::Open((Join-Path $Run 'stop'),'CreateNew','Write','None').Dispose()
 }
 if ($DryRun -and $Action -notin 'stop','check') { throw 'Use check before starting.' }
+function Test-CompletedStop($Stamp) {
+    if ($Stamp.id -cnotmatch '^[a-f0-9]{32}$' -or !$catalog.Contains($Stamp.route) -or
+        !$Stamp.instance -or ($Stamp.pid -isnot [long] -and $Stamp.pid -isnot [int]) -or $Stamp.pid -le 0) { return $false }
+    $dir = Join-Path $store $Stamp.id
+    if (!(Test-Path -LiteralPath "$dir\stop" -PathType Leaf) -or (Test-Path -LiteralPath "$dir\ready.json")) { return $false }
+    if ($catalog[$Stamp.route].port -in (Get-ListeningPorts)) { return $false }
+    if (Get-CimInstance Win32_Process -Filter "ProcessId=$($Stamp.pid)" -ErrorAction Stop) { return $false }
+    return ((Read-StrataFile $record).id -ceq $Stamp.id)
+}
+function Clear-StartupRecord($Id) {
+    if (!(Test-Path -LiteralPath $loading)) { return }
+    if ((Read-StrataFile $loading).id -cne $Id) { throw 'Startup record changed.' }
+    if (!$DryRun) { [IO.File]::Delete($loading) }
+}
+function Assert-AbandonedStart($Pending) {
+    if (!$catalog.Contains($Pending.route) -or $Pending.id -cnotmatch '^[a-f0-9]{32}$' -or
+        "$($Pending.controller)" -cnotmatch '^[1-9][0-9]*$') { throw 'Invalid startup record.' }
+    $dir = Join-Path $store $Pending.id
+    $workers = Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction Stop
+    if ((Get-CimInstance Win32_Process -Filter "ProcessId=$($Pending.controller)" -ErrorAction Stop) -or
+        ($workers | Where-Object { $_.CommandLine -like "*$($Pending.id)*" }) -or
+        ($Pending.worker -and ($workers.ProcessId -contains $Pending.worker)) -or
+        (Test-Path -LiteralPath "$dir\ready.json") -or $catalog[$Pending.route].port -in (Get-ListeningPorts)) {
+        throw 'Startup may still be active. No changes made.'
+    }
+}
+$launching = $null
+if ($Action -eq 'stop' -and (Test-Path -LiteralPath $loading)) {
+    try { $launching = Read-StrataFile $loading }
+    catch { if (Test-Path -LiteralPath $loading) { throw } }
+}
+if ($launching) {
+    if ($launching.id -cnotmatch '^[a-f0-9]{32}$' -or ($ExpectedRun -and $ExpectedRun -cne $launching.id)) {
+        throw 'Startup identity changed. No takeover.'
+    }
+    $ExpectedRun = $launching.id
+    Write-Host 'Loading in progress. Waiting to verify this specific worker.'
+}
 if ($Action -in 'start','check') {
     $probe = @(& $Python -I -B -X utf8 -u $Worker check $Route $Engine)
     if ($LASTEXITCODE -or $probe[-1] -cnotmatch '^\d+\.\d+\.\d+$') { throw 'Strata preflight failed.' }
@@ -77,16 +116,33 @@ if ($Action -in 'start','check') {
     Write-Host "Validated $Route on engine $Engine"
     if ($Action -eq 'check') { return }
 }
-$lock = Enter-GpuLauncher
+# Stop can arrive during a 340 s startup plus up to 35 s of draining.
+$lock = if ($Action -eq 'stop') { Enter-GpuLauncher -WaitSeconds 420 } else { Enter-GpuLauncher }
 try {
     if ($Action -ne 'start') {
         if (!(Test-Path -LiteralPath $record)) {
+            if ($launching -and (Test-Path -LiteralPath $loading)) {
+                Assert-AbandonedStart $launching
+                Clear-StartupRecord $launching.id
+                if (!$DryRun) { Clear-LocalComfyBlock }
+                Write-Host 'Abandoned startup verified. No active model found.'
+                return $launching.id
+            }
             if ($ExpectedRun -or $Action -eq 'sync') { throw 'No matching managed worker.' }
             Write-Host 'No managed Strata worker. Other listeners are preserved.'
             return
         }
         $stamp = Read-StrataFile $record
         if (!$stamp.instance -or ($ExpectedRun -and $stamp.id -cne $ExpectedRun)) { throw 'Managed instance changed.' }
+        if ($Action -eq 'stop' -and (Test-CompletedStop $stamp)) {
+            if (!$DryRun) {
+                Clear-StartupRecord $stamp.id
+                [IO.File]::Delete($record)
+                Clear-LocalComfyBlock
+                Write-Host 'Previous shutdown verified. Released its stale record.'
+            } else { Write-Host 'Previous shutdown verified. Stale record can be released.' }
+            return $stamp.id
+        }
         $null = Confirm-Worker $stamp
         $current = $catalog[$stamp.route]
         if ($Action -eq 'sync') {
@@ -113,6 +169,7 @@ try {
             Request-Exit $run
             if (!$p.WaitForExit(35000) -or $current.port -in (Get-ListeningPorts)) { throw 'Shutdown not confirmed. No force stop.' }
         } finally { $p.Dispose() }
+        Clear-StartupRecord $stamp.id
         [IO.File]::Delete($record)
         Clear-LocalComfyBlock
         Write-Host 'Managed Strata worker stopped.'
@@ -123,6 +180,11 @@ try {
     if ((Get-VramMiB).Free -lt 17408 -or (Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory -lt 24MB) {
         throw 'Reference configuration requires 17 GiB free VRAM and 24 GiB free RAM.'
     }
+    if (Test-Path -LiteralPath $loading) {
+        $pending = Read-StrataFile $loading
+        Assert-AbandonedStart $pending
+        Clear-StartupRecord $pending.id
+    }
     $id = [guid]::NewGuid().ToString('N')
     $run = Join-Path $store $id
     [void][IO.Directory]::CreateDirectory($run)
@@ -130,8 +192,10 @@ try {
     $p = $null
     $committed = $false
     try {
+        Write-TaskText $loading (@{ id=$id; route=$Route; controller=$PID } | ConvertTo-Json -Compress)
         $argsList = @('-I','-B','-X','utf8','-u',('"' + $Worker + '"'),'serve',$Route,$Engine,('"' + $run + '"'))
         $p = Start-Process -FilePath $Python -ArgumentList $argsList -WorkingDirectory $run -WindowStyle Hidden -PassThru
+        Write-TaskText $loading (@{ id=$id; route=$Route; controller=$PID; worker=$p.Id; workerTicks=$p.StartTime.ToUniversalTime().Ticks.ToString() } | ConvertTo-Json -Compress)
         $clock = [Diagnostics.Stopwatch]::StartNew()
         while (!(Test-Path -LiteralPath "$run\ready.json")) {
             if ($p.HasExited -or $clock.Elapsed.TotalSeconds -gt 340) { throw 'Startup failed. Check private worker logs.' }
@@ -145,13 +209,17 @@ try {
         Send-RouteTicket $Route $id
         Write-Host "Ready on loopback port $($catalog[$Route].port)."
     } finally {
-        if (!$committed) {
-            if ($p -and !$p.HasExited) {
-                Request-Exit $run
-                if (!$p.WaitForExit(35000)) { throw 'Startup cancelled. Worker is still draining.' }
+        try {
+            if (!$committed) {
+                if ($p -and !$p.HasExited) {
+                    Request-Exit $run
+                    if (!$p.WaitForExit(35000)) { throw 'Startup cancelled. Worker is still draining.' }
+                }
+                Clear-LocalComfyBlock
             }
-            Clear-LocalComfyBlock
+            Clear-StartupRecord $id
+        } finally {
+            if ($p) { $p.Dispose() }
         }
-        if ($p) { $p.Dispose() }
     }
 } finally { Exit-GpuLauncher $lock }

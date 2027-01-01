@@ -5,5 +5,7 @@
   "Enable all entries": "全开",
   "Disable all entries": "全关",
   "Selected books": "全部所选世界书",
-  "World Info entry switches": "世界书条目开关"
+  "World Info entry switches": "世界书条目开关",
+  "Reset incomplete. Affected books are paused. Check the server plugin and retry.": "换卡重置未完成，对应的书已暂停参与生成。请确认服务端插件已启用，再重试。",
+  "Could not confirm changes. Check the server plugin and pending edits, then retry.": "开关变更未确认。请检查服务端插件和未保存编辑，必要时保存草稿后刷新重试。"
 }

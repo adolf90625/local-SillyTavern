@@ -50,3 +50,51 @@ foreach ($port in @($GpuModelPorts + @(8189,8080))) {
     if (!$refused) { throw "Accepted occupied GPU slot $port" }
 }
 Write-Output 'Verified ownership and exclusion'
+
+# Extract only the predicates. Never execute the service manager from the test.
+$manager = Join-Path $PSScriptRoot '../../runtime/strata/manage.ps1'
+$syntax = [Management.Automation.Language.Parser]::ParseFile($manager,[ref]$null,[ref]$null)
+foreach ($name in 'Test-CompletedStop','Assert-AbandonedStart') {
+    $fn = $syntax.Find({ param($a)
+        $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $name
+    }, $false)
+    if (!$fn) { throw "Missing $name" }
+    . ([scriptblock]::Create($fn.Extent.Text))
+}
+function Get-ListeningPorts { return $listeners }
+function Get-CimInstance($ClassName,$Filter,$ErrorAction) {
+    if ($Filter -like 'Name=*') { return $pythonProcesses }
+    if ($running) { return @{ ProcessId=12 } }
+}
+function Read-StrataFile($File) { return @{id=$observed} }
+$store = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N'))
+$record = Join-Path $store 'current.json'
+$catalog = @{ daily=@{port=8095} }
+$proof = @{ id='b'*32; pid=12; route='daily'; instance='c'*32; controller=11; worker=12 }
+$observed = $proof.id
+$dir = Join-Path $store $proof.id
+$running = $false
+$listeners = @()
+$pythonProcesses = @()
+[void][IO.Directory]::CreateDirectory($dir)
+try {
+    if (Test-CompletedStop $proof) { throw 'Missing stop signal accepted.' }
+    [IO.File]::WriteAllText((Join-Path $dir 'stop'), '')
+    if (!(Test-CompletedStop $proof)) { throw 'Late exit not recognized.' }
+    Assert-AbandonedStart $proof
+    foreach ($scenario in 'port','pid','worker','ready') {
+        $running = $scenario -eq 'pid'
+        $listeners = if ($scenario -eq 'port') { @(8095) }
+        $pythonProcesses = if ($scenario -eq 'worker') { @(@{ ProcessId=12; CommandLine=$proof.id }) }
+        if ($scenario -eq 'ready') { [IO.File]::WriteAllText((Join-Path $dir 'ready.json'), '{}') }
+        if ($scenario -ne 'worker' -and (Test-CompletedStop $proof)) { throw "Unsafe stop cleanup for $scenario" }
+        $blocked=$false
+        try { Assert-AbandonedStart $proof } catch { $blocked=$true }
+        if (!$blocked) { throw "Unsafe startup cleanup for $scenario" }
+    }
+} finally {
+    [IO.File]::Delete((Join-Path $dir 'stop'))
+    [IO.File]::Delete((Join-Path $dir 'ready.json'))
+    [IO.Directory]::Delete($dir)
+    [IO.Directory]::Delete($store)
+}

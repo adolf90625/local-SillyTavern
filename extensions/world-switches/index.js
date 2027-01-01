@@ -1,76 +1,47 @@
 import { worldInfoCache } from '/scripts/world-info.js';
-import { owner, tracked, protectScan, updateBook } from './entries.js';
+import { owner, tracked, createSwitchQueue, switchApi, updateBook } from './entries.js';
 
 const key = 'world-switches';
 const ctx = () => SillyTavern.getContext();
 const books = () => tracked(ctx().extensionSettings[key], ctx().getWorldInfoNames());
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 const t = text => ctx().translate(text);
-const pending = new Set();
-let previous, panel;
-let epoch = 0;
+let panel, queue;
 let active = false;
-let busy = false;
-let queue = Promise.resolve();
 
-async function api(action, name, data) {
-    const res = await fetch('/api/worldinfo/' + action, {
-        method: 'POST', headers: ctx().getRequestHeaders(), cache: 'no-store', redirect: 'error',
-        body: JSON.stringify({ name, data }), signal: AbortSignal.timeout(7000),
+function setupQueue() {
+    return createSwitchQueue({
+        initial: ctx().accountStorage.getItem(key),
+        names: books,
+        settle: batch => batch.some(name => worldInfoCache.has(name)) ? wait(1200) : undefined,
+        remember: id => ctx().accountStorage.setItem(key, id),
+        draw: render,
+        warn(error, automatic) {
+            console.warn('[world-switches]', error.message);
+            toastr.warning(t(automatic
+                ? 'Reset incomplete. Affected books are paused. Check the server plugin and retry.'
+                : 'Could not confirm changes. Check the server plugin and pending edits, then retry.'));
+        },
+        async apply(name, enabled, current) {
+            return updateBook({
+                name, enabled, current, wait, cache: worldInfoCache,
+                api: (...args) => switchApi(ctx(), ...args),
+                async refresh(book, value) {
+                    const c = ctx();
+                    await c.reloadWorldInfoEditor(book, false);
+                    await c.eventSource.emit(c.eventTypes.WORLDINFO_UPDATED, book, value);
+                },
+            });
+        },
     });
-    if (!res.ok) throw new Error('World Info HTTP ' + res.status);
-    const result = await res.json();
-    if (action === 'get' ? !result?.entries : !result?.ok) throw new Error('World Info operation failed');
-    return result;
-}
-
-function enqueue(names, enabled, target = null) {
-    const version = ++epoch;
-    busy = true;
-    for (const name of names) pending.add(name);
-    render();
-    const current = () => active && version === epoch;
-    queue = queue.catch(() => {}).then(async () => {
-        for (const name of names) {
-            if (!current()) return;
-            try {
-                await updateBook({
-                    name, enabled, api, cache: worldInfoCache, wait, current,
-                    async refresh(book, value) {
-                        const c = ctx();
-                        await c.reloadWorldInfoEditor(book, false);
-                        await c.eventSource.emit(c.eventTypes.WORLDINFO_UPDATED, book, value);
-                    },
-                });
-                if (current()) pending.delete(name);
-            } catch {
-                if (current()) toastr.warning(t('World Info save failed. Review edits and retry.'));
-            }
-        }
-        if (target && current() && !pending.size) ctx().accountStorage.setItem(key, target);
-    }).finally(() => {
-        if (current()) {
-            busy = false;
-            render();
-        }
-    });
-    return queue;
 }
 
 function changed() {
-    const next = owner(ctx());
-    if (!active || !next || next === previous) return;
-    const old = previous;
-    previous = next;
-    if (old && books().length) return enqueue(books(), false, next);
-    ctx().accountStorage.setItem(key, next);
+    if (active) return queue.changed(owner(ctx()));
 }
 
 function scan(lore) {
-    if (!active) return;
-    const next = owner(ctx());
-    const names = next && previous && next !== previous ? new Set(books()) : pending;
-    protectScan(lore, names);
+    if (active) queue.scan(lore, owner(ctx()));
 }
 
 function render() {
@@ -80,7 +51,7 @@ function render() {
     const select = document.createElement('select');
     select.multiple = true;
     select.size = 5;
-    select.disabled = busy;
+    select.disabled = queue.busy;
     select.className = 'text_pole';
     select.setAttribute('aria-label', t('Books to reset on character change'));
     for (const name of c.getWorldInfoNames()) select.add(new Option(name, name, false, enabled.includes(name)));
@@ -94,7 +65,7 @@ function render() {
         const selected = [...select.selectedOptions].map(o => o.value);
         c.extensionSettings[key] = selected;
         c.saveSettingsDebounced();
-        for (const name of pending) if (!selected.includes(name)) pending.delete(name);
+        queue.reconcile();
         render();
     };
     function row(title, names) {
@@ -107,15 +78,15 @@ function render() {
             const button = document.createElement('button');
             button.className = 'menu_button menu_button_icon';
             button.type = 'button';
-            button.disabled = busy;
+            button.disabled = queue.busy;
             button.textContent = t(on ? 'Enable all entries' : 'Disable all entries');
-            button.onclick = () => { if (!busy) void enqueue(names, on); };
+            button.onclick = () => { if (!queue.busy) void queue.enqueue(names, on); };
             line.append(button);
         }
         panel.append(line);
     }
     if (enabled.length) row(t('Selected books'), enabled);
-    for (const name of enabled) row((pending.has(name) ? '⚠ ' : '') + name, [name]);
+    for (const name of enabled) row((queue.blocked.has(name) ? '⏸ ' : queue.failed.has(name) ? '⚠ ' : '') + name, [name]);
 }
 
 function mount() {
@@ -139,7 +110,7 @@ export function onActivate() {
     if (active) return;
     active = true;
     const c = ctx();
-    previous = c.accountStorage.getItem(key);
+    queue = setupQueue();
     c.eventSource.makeFirst(c.eventTypes.WORLDINFO_ENTRIES_LOADED, scan);
     c.eventSource.makeFirst(c.eventTypes.CHAT_CHANGED, changed);
     c.eventSource.on(c.eventTypes.APP_READY, mount);
@@ -147,9 +118,7 @@ export function onActivate() {
 
 export function onDisable() {
     active = false;
-    epoch++;
-    busy = false;
-    pending.clear();
+    queue?.dispose();
     const c = ctx();
     c.eventSource.removeListener(c.eventTypes.WORLDINFO_ENTRIES_LOADED, scan);
     c.eventSource.removeListener(c.eventTypes.CHAT_CHANGED, changed);

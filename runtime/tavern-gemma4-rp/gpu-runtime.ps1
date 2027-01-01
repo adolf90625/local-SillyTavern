@@ -5,10 +5,10 @@ $ComfyBlockFile = Join-Path $StateDir 'no-comfyui.flag'
 $MossPython = $env:COMFY_PYTHON
 $MossEntry = if ($env:COMFY_ENTRY) { $env:COMFY_ENTRY } elseif ($env:COMFY_ROOT) { Join-Path $env:COMFY_ROOT 'main.py' }
 
-function Enter-GpuLauncher {
+function Enter-GpuLauncher([ValidateRange(1,600)][int]$WaitSeconds = 300) {
     $lock = [Threading.Mutex]::new($false, 'Local\LocalTavernGpuLauncher')
     try {
-        try { $held = $lock.WaitOne([TimeSpan]::FromSeconds(300)) }
+        try { $held = $lock.WaitOne([TimeSpan]::FromSeconds($WaitSeconds)) }
         catch [Threading.AbandonedMutexException] {
             $held = $true
             Write-Warning '上一次启动器异常退出，正在重新检查端口和进程。'

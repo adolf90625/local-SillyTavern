@@ -31,7 +31,13 @@ flowchart TD
     GPU -.-> M
 ```
 
-## v1.1.0 的可选组件
+## v1.1.1 升级注意
+
+使用批量世界书开关时必须同步安装 [服务端插件](plugins/world-switches) 和 [浏览器扩展](extensions/world-switches)。重启宿主后刷新所有设备上的旧标签页。新版遇到冲突会拒绝旧请求，缺少后端时不会降级为整书写回。详见[升级与验证](docs/EXTENSIONS.md#world-switches)。
+
+剧情手册新增 Amuse 8098 直连，切换候选或编辑来源后会撤回过期建议。Strata 停止流程支持装载期间等待和异常退出后的记录核对。
+
+## 可选组件
 
 - [Strata 启动与回退](docs/STRATA.md)提供 Qwen4 Unbound 和 Amuse 的 8 套连接示例。Qwen4 默认 1M，Amuse 默认 256K。两者与 Gemma 和 MOSS 共用 GPU 互斥锁。
 - [配置联动和世界书开关](docs/EXTENSIONS.md)可按需安装。未配置任何世界书时，换卡不会写入世界书。

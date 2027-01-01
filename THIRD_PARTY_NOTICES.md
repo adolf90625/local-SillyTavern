@@ -18,4 +18,6 @@
 
 工作流还涉及 KJNodes、VideoHelperSuite 和本地模型适配节点。JSON 引用节点接口，未附带这些节点的实现。请自行核对来源与版本。
 
+世界书服务端复用宿主的 sanitize-filename 和 write-file-atomic。两项依赖均在开发清单中固定版本，许可以对应包随附文件为准。
+
 测试依赖 Express、ws、css-select、htmlparser2 和 @adobe/css-tools。开发依赖版本列在 `package.json`，各包保留原作者的许可和声明。本仓库不附带宿主依赖目录、浏览器第三方打包文件或 MVU 客户端。

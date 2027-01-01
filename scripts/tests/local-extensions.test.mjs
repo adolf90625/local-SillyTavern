@@ -124,8 +124,13 @@ function setup() {
         refresh: () => { state.refreshed++; },
         api: async (op, name, data) => {
             assert.equal(name, 'A');
-            if (op === 'edit') { state.writes++; state.disk = structuredClone(data); }
-            return structuredClone(state.disk);
+            if (op === 'apply') {
+                assert.deepEqual(Object.keys(data).sort(), ['enabled', 'revision']);
+                if (data.revision !== JSON.stringify(state.disk)) throw new Error('Concurrent edit');
+                state.writes++;
+                setEntries(state.disk, data.enabled);
+            }
+            return { data: structuredClone(state.disk), revision: JSON.stringify(state.disk) };
         },
     };
     return { state, options };
@@ -160,7 +165,7 @@ test('preserve outstanding editor changes and refuse a second device change', as
 });
 test('failed write verification cannot replace the cache', async () => {
     const { options, state } = setup();
-    options.api = () => book();
+    options.api = () => ({ data: book(), revision: 'stable' });
     await assert.rejects(updateBook(options), /conflict/);
     assert.deepEqual(options.cache.get('A'), book());
     assert.equal(state.refreshed, 0);

@@ -37,25 +37,135 @@ export function protectScan(lore, names) {
     }
 }
 
-// Do not cancel the editor's shared debounce or mutate a cached object before confirmation.
+// The browser never submits a whole book. This also avoids cancelling the
+// shared debounce timer used by the native World Info editor.
+export async function switchApi(ctx, action, name, patch = {}) {
+    const res = await fetch('/api/plugins/world-switches/' + action, {
+        method: 'POST', headers: ctx.getRequestHeaders(), cache: 'no-store', redirect: 'error',
+        body: JSON.stringify({ name, ...patch }), signal: AbortSignal.timeout(7000),
+    });
+    if (!res.ok) throw new Error('World Info HTTP ' + res.status);
+    const result = await res.json();
+    if (!result?.ok || !result.data?.entries || !/^[a-f0-9]{64}$/.test(result.revision)) {
+        throw new Error('Invalid World Info response');
+    }
+    return result;
+}
+
 export async function updateBook({ name, enabled, api, cache, current, wait, refresh }) {
     const equal = (a, b) => JSON.stringify(a) === JSON.stringify(b);
     const dirty = disk => cache.has(name) && !equal(cache.get(name), disk);
-    let disk = await api('get', name);
-    if (dirty(disk)) {
+    let snapshot = await api('snapshot', name);
+    if (dirty(snapshot.data)) {
         await wait(1200);
-        disk = await api('get', name);
+        if (!current()) return;
+        snapshot = await api('snapshot', name);
     }
     if (!current()) return;
+    const disk = snapshot.data;
     if (dirty(disk)) throw new Error('Unsaved World Info changes');
     const next = structuredClone(disk);
-    if (!setEntries(next, enabled)) return;
-    const latest = await api('get', name);
-    if (!current()) return;
-    if (!equal(latest, disk) || dirty(disk)) throw new Error('Concurrent World Info edit');
-    await api('edit', name, next);
-    const saved = await api('get', name);
-    if (!equal(saved, next) || (dirty(disk) && dirty(next))) throw new Error('World Info save conflict');
-    cache.set(name, saved);
-    await refresh(name, structuredClone(saved));
+    if (!setEntries(next, enabled)) return disk;
+
+    const saved = await api('apply', name, { revision: snapshot.revision, enabled });
+    if (!equal(saved.data, next)) throw new Error('World Info save conflict');
+    const check = await api('snapshot', name);
+    if (check.revision !== saved.revision || !equal(check.data, next) || (dirty(disk) && dirty(next))) {
+        throw new Error('World Info save conflict');
+    }
+    cache.set(name, check.data);
+    await refresh(name, structuredClone(check.data));
+    return check.data;
+}
+
+// Only unfinished automatic resets suppress scans. A failed manual operation
+// must not suppress entries that were already enabled on this character.
+export function createSwitchQueue({ initial, names, apply, remember, warn, draw, settle }) {
+    let previous = initial;
+    let pendingOwner = null;
+    let epoch = 0;
+    let tail = Promise.resolve();
+    let busy = false;
+    const blocked = new Set();
+    const failed = new Set();
+
+    function reconcile() {
+        const selected = new Set(names());
+        for (const list of [blocked, failed]) {
+            for (const name of list) if (!selected.has(name)) list.delete(name);
+        }
+        if (pendingOwner && pendingOwner === previous && !blocked.size) {
+            remember(pendingOwner);
+            pendingOwner = null;
+        }
+    }
+
+    function enqueue(selected, enabled, target = null) {
+        if (!target && busy) return tail;
+        const batch = [...new Set(selected)].filter(name => names().includes(name));
+        if (target) {
+            pendingOwner = target;
+            blocked.clear();
+            failed.clear();
+            for (const name of batch) blocked.add(name);
+        }
+        const version = ++epoch;
+        const current = () => epoch === version;
+        busy = true;
+        draw();
+        tail = tail.catch(() => {}).then(async () => {
+            // Even an edit reverted to its old value can still have a native save queued.
+            if (current() && batch.length && settle) await settle(batch);
+            for (const name of batch) {
+                if (!current()) return;
+                try {
+                    await apply(name, enabled, current);
+                    if (!current()) return;
+                    failed.delete(name);
+                    blocked.delete(name);
+                } catch (error) {
+                    if (current()) {
+                        failed.add(name);
+                        warn(error, blocked.has(name));
+                    }
+                }
+            }
+            if (current()) reconcile();
+        }).finally(() => {
+            if (current()) {
+                busy = false;
+                draw();
+            }
+        });
+        return tail;
+    }
+
+    return {
+        get busy() { return busy; },
+        failed,
+        blocked,
+        enqueue,
+        reconcile,
+        changed(next) {
+            if (!next || next === previous) return;
+            const old = previous;
+            previous = next;
+            if (!old) {
+                remember(next);
+                return;
+            }
+            return enqueue(names(), false, next);
+        },
+        scan(lore, next) {
+            const crossing = next && previous && next !== previous;
+            protectScan(lore, crossing ? new Set(names()) : blocked);
+        },
+        dispose() {
+            epoch++;
+            busy = false;
+            pendingOwner = null;
+            blocked.clear();
+            failed.clear();
+        },
+    };
 }

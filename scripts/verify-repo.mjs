@@ -32,6 +32,8 @@ const required = [
     'extensions/local-profile-switch/index.js', 'extensions/local-profile-switch/manifest.json',
     'extensions/local-profile-switch/target.json', 'extensions/local-profile-switch/routes.json',
     'extensions/world-switches/index.js', 'extensions/world-switches/manifest.json',
+    'plugins/world-switches/index.mjs', 'scripts/tests/world-switches.test.mjs', 'scripts/tests/story-notes.test.mjs',
+    'extensions/local-story/index.js', 'extensions/local-story/route.js',
     'extensions/world-switches/entries.js', 'extensions/world-switches/zh-cn.json',
     'scripts/tests/local-extensions.test.mjs', 'scripts/tests/strata.test.mjs',
     'scripts/tests/strata-fixture.ps1', 'scripts/tests/strata-fixture.py',
