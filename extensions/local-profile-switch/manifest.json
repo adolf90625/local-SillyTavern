@@ -1,0 +1,15 @@
+{
+  "display_name": "Local profile switch",
+  "loading_order": 98,
+  "js": "index.js",
+  "author": "Local",
+  "version": "1.1.0",
+  "minimum_client_version": "1.20.2",
+  "hooks": {
+    "activate": "onActivate",
+    "disable": "onDisable",
+    "clean": "onDisable"
+  },
+  "requires": [],
+  "optional": []
+}

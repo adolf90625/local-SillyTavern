@@ -1,0 +1,9 @@
+{
+  "World Info save failed. Review edits and retry.": "世界书未保存，请检查编辑内容后重试。",
+  "Books to reset on character change": "换卡时关闭下列世界书的所有条目（可多选）",
+  "Changes are saved to the selected books. Back up first.": "更改会写入所选世界书，请先备份。",
+  "Enable all entries": "全开",
+  "Disable all entries": "全关",
+  "Selected books": "全部所选世界书",
+  "World Info entry switches": "世界书条目开关"
+}

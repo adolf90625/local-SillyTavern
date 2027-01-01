@@ -1,0 +1,68 @@
+{
+  "daily": {
+    "name": "Qwen4 Daily 1M",
+    "model": "qwen4-unbound-local",
+    "port": 8095,
+    "context": 1048576,
+    "limit": 65536,
+    "kv": "int8"
+  },
+  "narrative": {
+    "name": "Qwen4 Narrative 1M",
+    "model": "qwen4-unbound-local",
+    "port": 8095,
+    "context": 1048576,
+    "limit": 8192,
+    "kv": "int8"
+  },
+  "writer": {
+    "name": "Qwen4 Writer 1M",
+    "model": "qwen4-unbound-local",
+    "port": 8095,
+    "context": 1048576,
+    "limit": 16384,
+    "kv": "int8"
+  },
+  "compact": {
+    "name": "Qwen4 Compact 64K",
+    "model": "qwen4-unbound-local",
+    "port": 8095,
+    "context": 65536,
+    "limit": 2048,
+    "kv": "int8"
+  },
+  "fast": {
+    "name": "Amuse Fast 64K",
+    "model": "amuse-glummer-local",
+    "port": 8098,
+    "context": 65536,
+    "limit": 2048,
+    "kv": "q8_0",
+    "draft": 4
+  },
+  "balanced": {
+    "name": "Amuse Balanced 256K",
+    "model": "amuse-glummer-local",
+    "port": 8098,
+    "context": 262144,
+    "limit": 8192,
+    "kv": "q8_0"
+  },
+  "long": {
+    "name": "Amuse Long 1M",
+    "model": "amuse-glummer-local",
+    "port": 8098,
+    "context": 1048576,
+    "limit": 8192,
+    "kv": "q4_1"
+  },
+  "offload": {
+    "name": "Amuse Offload 1M",
+    "model": "amuse-glummer-local",
+    "port": 8098,
+    "context": 1048576,
+    "limit": 8192,
+    "kv": "q8_0",
+    "resident": 6
+  }
+}

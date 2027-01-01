@@ -13,10 +13,17 @@
 - **私有工作流改造与哈希固定**：将 `workflows/*.json`（**API 格式**，非界面导出图）复制到 `COMFY_WORKFLOWS_DIR` 指向的私有目录后再替换占位模型名并核对节点；保留节点编号接口（图像节点 `2` 专供可选 `STORY_DIRECTOR_*_LORA` 钩子）。人工核对改动后，按 `docs/WORKFLOW-CUSTOMIZATION.md` 重算并写入私有 `.env` 的 `STORY_DIRECTOR_*_SHA256`，不得修改插件代码绕过哈希校验。
 - **宿主插件与扩展部署**：在宿主 `config.yaml` 启用 `enableServerPlugins: true`；先检查宿主已有目录避免覆盖用户本地改动，再按原目录名将 `plugins/story-director` 部署到宿主 `plugins/`、将 `extensions/story-director` 部署到宿主 `public/scripts/extensions/third-party/`（二者必须成对同步更新）。`extensions/local-story`、`extensions/p22-guard`（同进 `public/scripts/extensions/third-party/`）与 `plugins/gemma-guard`（进 `plugins/`）仅作可选组件。
 
+## v1.1.0 适配要点
+
+- 先读 [Strata](docs/STRATA.md) 和 [扩展](docs/EXTENSIONS.md)。全套测试还需要 Python 3.12。用户只想使用 Gemma 时，无须安装 Strata 的新组件。
+- 新增路线时同步修改扩展目录的 `routes.json`、同名预设、控制器允许值、离线夹具及说明。先用 `manage.ps1 check` 验证安装。发布树的 `target.json` 必须为 `{}`。禁止把运行中的扩展目录直接提交。
+- 世界书名单默认空，只接受用户主动选择。禁止预填书名、从私人配置复制连接信息或静默更改旧存档。外部 MVU 应保持单一结算方。
+- `Close Everything.cmd` 先预检再关闭。新模型没有可信记录时保持原状，不能因为可访问回环端口而接管 Codex 或独立服务。
+
 ## 架构红线（严禁触碰）
 
 - **禁止污染仓库与触发发布拦截**：不得将本机绝对路径、API Key、角色卡、聊天记录、非 SFW 提示词或私藏 LoRA 名称写入受 Git 追踪的文件；**禁止在仓库根目录创建 `.env*`、`.state`、`node_modules`、日志、图片或备份目录**（`scripts/verify-repo.mjs` 会直接拒绝，即使已被 `.gitignore` 忽略），依赖测试一律通过 `$env:ST_ROOT` 复用宿主 `node_modules`。
-- **禁止破坏 GPU 显存互斥与端口归属**：保持主对话 GPU 槽位（`8097` 及预留槽位 `8095/8096/8098/8099`）与 `ComfyUI / MOSS (8189)` 的启动互斥，不可绕过命名互斥锁或按端口强杀未知进程；不得移除纯 CPU 后端（`18119`、`18120 -> 18121`）的 `0 MiB VRAM` 隔离、Windows Job Object 回收及空闲卸载机制。
+- **禁止破坏 GPU 显存互斥与端口归属**：保持主对话 GPU 槽位（`8097` 及其他槽位 `8095/8096/8098/8099`）与 `ComfyUI / MOSS (8189)` 的启动互斥，不可绕过命名互斥锁或按端口强杀未知进程；不得移除纯 CPU 后端（`18119`、`18120 -> 18121`）的 `0 MiB VRAM` 隔离、Windows Job Object 回收及空闲卸载机制。
 - **禁止放宽内部端口监听与宿主安全策略**：所有模型、Guard、ComfyUI、MVU 与分镜端口**只能绑定回环 `127.0.0.1`**，严禁改成 `0.0.0.0` 或路由转发；手机/局域网访问仅允许开放 SillyTavern `:8000`，且必须开启 `whitelistMode` 与 `basicAuthMode` 并保留 CSRF 与出站过滤。
 - **禁止擅自启用已知不稳定参数**：不得在默认或公开预设中开启 `--leviathan --stochastic-mtp`（参考机实测多次触发显存保护）。
 - **禁止魔改宿主源码与破坏双端写回保护**：不得修改 SillyTavern 宿主源码；严禁破坏 Story Director 同进程读取最新存档后的单消息局部写回（`/chat/patch`）与惰性旧附件迁移逻辑，也不得移除或绕过 `/api/chats/save` 的过期合并并发提醒。

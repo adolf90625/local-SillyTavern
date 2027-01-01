@@ -1,0 +1,21 @@
+{
+  "chat_completion_source": "custom",
+  "custom_url": "http://127.0.0.1:8098/v1",
+  "custom_model": "amuse-glummer-local",
+  "custom_prompt_post_processing": "semi",
+  "openai_max_context": 65536,
+  "openai_max_tokens": 2048,
+  "stream_openai": true,
+  "temperature": 1,
+  "top_p": 0.95,
+  "top_k": 64,
+  "frequency_penalty": 0,
+  "presence_penalty": 0,
+  "n": 1,
+  "media_inlining": false,
+  "reverse_proxy": "",
+  "custom_include_headers": "",
+  "custom_include_body": "",
+  "custom_exclude_body": "",
+  "max_context_unlocked": true
+}

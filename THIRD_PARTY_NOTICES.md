@@ -11,6 +11,8 @@
 | MiniMax H3 | 本地音视频联合生成节点 | 按所选实现和权重的随附条款 |
 | [Gemma 4](https://ai.google.dev/gemma/docs) 和 RPBizkit-Gemma4-v2 | 对话及稀疏分镜模型 | 基础模型、微调和量化版本各自的模型卡 |
 | [Qwen3](https://github.com/QwenLM/Qwen3) 和 Qwen3.5 | 轻量分镜及变量更新 | 按具体版本和量化来源核对 |
+| Qwen4 Unbound、Amuse Glummer 和可选草稿模型 | 外部本地推理 | 按对应基础模型、衍生权重和运行时随附条款核对 |
+| [ST-BaiBai-Book](https://github.com/baibai-git/ST-BaiBai-Book) | 可选的记忆协作思路 | 仅在文档讨论集成，未分发其代码、分支或补丁 |
 | Strata / PolyStrata | 主对话引擎与专家调度 | 用户安装版本的条款 |
 | [FFmpeg / FFprobe](https://ffmpeg.org/legal.html) | 视频拼接、音频裁剪及媒体验证 | 许可取决于具体构建与启用的组件 |
 

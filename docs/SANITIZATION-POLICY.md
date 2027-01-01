@@ -38,7 +38,7 @@ try { node scripts/verify-repo.mjs } finally { Remove-Item Env:RELEASE_SCAN_PRIV
 
 ## 验证依赖
 
-使用 Node.js 24.2 或更高版本。严格验证需要 PowerShell 7、FFmpeg 和 FFprobe。将 `pwsh`、`ffmpeg` 和 `ffprobe` 放在 PATH 中，或用环境变量指定程序路径。以下示例修改当前 PowerShell 进程的环境，不启动宿主。
+使用 Node.js 24.2 或更高版本，另备 Python 3.12（Windows 使用 `python`，Linux 使用 `python3`）。离线夹具仅使用标准库，验证模型配置和引擎清单，不装载权重。严格验证需要 PowerShell 7、FFmpeg 和 FFprobe。将 `pwsh`、`ffmpeg` 和 `ffprobe` 放在 PATH 中，或用环境变量指定程序路径。以下示例修改当前 PowerShell 进程的环境，不启动宿主。
 
 ```powershell
 $env:ST_ROOT = '<SILLYTAVERN_INSTALL_DIR>'

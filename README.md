@@ -16,6 +16,8 @@ flowchart TD
     ST -->|单人流式，可选| G["Guard · 18098"]
     G --> RP["PolyStrata · 8097"]
     ST -->|本机直连| RP
+    ST --> Q["Strata · Qwen4 8095 / Amuse 8098"]
+    GPU -.-> Q
     ST -.->|独立连接，可选| API["OpenAI 兼容端点"]
     ST --> SD["Story Director"]
     SD --> CPU["CPU 分镜 · 18119 / rules"]
@@ -28,6 +30,13 @@ flowchart TD
     GPU{"GPU 启动互斥"} -.-> RP
     GPU -.-> M
 ```
+
+## v1.1.0 的可选组件
+
+- [Strata 启动与回退](docs/STRATA.md)提供 Qwen4 Unbound 和 Amuse 的 8 套连接示例。Qwen4 默认 1M，Amuse 默认 256K。两者与 Gemma 和 MOSS 共用 GPU 互斥锁。
+- [配置联动和世界书开关](docs/EXTENSIONS.md)可按需安装。未配置任何世界书时，换卡不会写入世界书。
+- [一键关闭](docs/STRATA.md#一键关闭)支持先预检。外部 Codex 进程、未识别的监听和忙碌模型会保留。
+- [参考机对照数据](docs/BENCHMARKS-4090.md#qwen4-unbound-1m)记录长输入收益、冷启动和显存代价。未打包引擎、权重、第三方提示词或存档。
 
 ## 从哪一档开始
 
@@ -96,7 +105,7 @@ pwsh -NoProfile -File runtime/launchers/stop-comfyui.ps1
 | `8000` | SillyTavern 网页及同源 API |
 | `8095 / 8096` | 可选本机模型槽位，参考机分别用于 Qwen4 和 Qwen3.8 |
 | `8097` | Strata / PolyStrata 主对话，三个档位共用一个监听 |
-| `8098 / 8099` | 可选本机模型槽位，保留给其他 GPU 引擎。其他工具应避开这些端口 |
+| `8098 / 8099` | Amuse 和其他 GPU 模型预留位，独立工具应避开这些端口 |
 | `8189` | ComfyUI / MOSS，和上述 GPU 槽位互斥 |
 | `18098` | 可选 Guard，固定转发至 `8097` |
 | `18119` | Story Director 按需启动的 CPU 分镜服务 |
@@ -104,7 +113,7 @@ pwsh -NoProfile -File runtime/launchers/stop-comfyui.ps1
 
 ## 发布前验证
 
-在 Windows 上运行 `node scripts/verify-repo.mjs` 可扫描整个发布目录，校验原始许可证、换行、JSON 和脚本语法，并运行依赖齐全的测试。缺少宿主模块或媒体工具时，脚本会列出跳过的测试文件及原因。
+先安装 Python 3.12 供离线配置测试使用。在 Windows 上运行 `node scripts/verify-repo.mjs` 可扫描整个发布目录，校验原始许可证、换行、JSON 和脚本语法，并运行依赖齐全的测试。缺少宿主模块或媒体工具时，脚本会列出跳过的测试文件及原因。
 
 发布前和 CI 中，请先按[验证依赖](docs/SANITIZATION-POLICY.md)配置环境，再运行 `node scripts/verify-repo.mjs --strict`。严格模式要求全部测试通过。全套测试会启动临时回环服务，并用合成媒体实际执行拼接和探测，无需启动 GPU 模型。
 
