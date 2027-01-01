@@ -158,16 +158,17 @@ function install() {
     // previously disconnected user. Restore only an online state we suspended.
     function alignNative() {
         if (directSelected()) {directLabel();return;}
-        if (adjusting || key === null || key !== route()) return;
+        if (adjusting || key === null || key === 'settings-conflict' || key !== route()) return;
         const connected = getContext().onlineStatus !== 'no_connection';
         adjusting = true;
         try {
             if (!snapshot.ready && connected) {
-                suspended = true;
                 setOnlineStatus('no_connection');
-            } else if (snapshot.ready && suspended) {
-                suspended = false;
+                // The host can ignore status setters during a profile transition.
+                suspended = getContext().onlineStatus === 'no_connection';
+            } else if (snapshot.ready && suspended && !order?.blocked) {
                 if (!connected) setOnlineStatus('Gemma4 连接已核验');
+                suspended = getContext().onlineStatus === 'no_connection';
             }
         } finally { adjusting = false; }
     }
@@ -202,8 +203,10 @@ function install() {
         const currentCoverage = coverage();
         if (current !== key) {
             invalidate();
+            // Preserve an owned suspension across Guard profiles. An unrelated
+            // provider must never inherit the right to restore this status.
             key = current;
-            suspended = false;
+            if (key === null) suspended = false;
             show(key === null ? 'inactive' : 'checking');
         }
         if (key === null) return Promise.resolve(snapshot);

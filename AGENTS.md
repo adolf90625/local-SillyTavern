@@ -13,11 +13,12 @@
 - **私有工作流改造与哈希固定**：将 `workflows/*.json`（**API 格式**，非界面导出图）复制到 `COMFY_WORKFLOWS_DIR` 指向的私有目录后再替换占位模型名并核对节点；保留节点编号接口（图像节点 `2` 专供可选 `STORY_DIRECTOR_*_LORA` 钩子）。人工核对改动后，按 `docs/WORKFLOW-CUSTOMIZATION.md` 重算并写入私有 `.env` 的 `STORY_DIRECTOR_*_SHA256`，不得修改插件代码绕过哈希校验。
 - **宿主插件与扩展部署**：在宿主 `config.yaml` 启用 `enableServerPlugins: true`；先检查宿主已有目录避免覆盖用户本地改动，再按原目录名将 `plugins/story-director` 部署到宿主 `plugins/`、将 `extensions/story-director` 部署到宿主 `public/scripts/extensions/third-party/`（二者必须成对同步更新）。`extensions/local-story`、`extensions/p22-guard`（同进 `public/scripts/extensions/third-party/`）与 `plugins/gemma-guard`（进 `plugins/`）仅作可选组件。
 
-## v1.1.1 适配要点
+## v1.1.2 适配要点
 
 - 先读 [Strata](docs/STRATA.md) 和 [扩展](docs/EXTENSIONS.md)。全套测试还需要 Python 3.12。用户只想使用 Gemma 时，无须安装 Strata 的新组件。
 - 新增路线时同步修改扩展目录的 `routes.json`、同名预设、控制器允许值、离线夹具及说明。先用 `manage.ps1 check` 验证安装。发布树的 `target.json` 必须为 `{}`。禁止把运行中的扩展目录直接提交。
 - 同步部署两个名为 `world-switches` 的前后端目录。禁止回退到客户端整书覆盖。世界书名单默认空，只接受用户主动选择。禁止预填书名、从私人配置复制连接信息或静默更改旧存档。外部 MVU 应保持单一结算方。
+- 记忆扩展接入前先读 [接入说明](docs/MEMORY.md)。只复制通用策略，不提交私人记忆、原始对话、第三方插件或个人预设。核对连接时保留配置外层和自定义快照的字段。只有唯一且完整的标识才能忽略排序。
 - `Close Everything.cmd` 先预检再关闭。新模型没有可信记录时保持原状，不能因为可访问回环端口而接管 Codex 或独立服务。
 
 ## 架构红线（严禁触碰）

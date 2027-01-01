@@ -10,25 +10,31 @@ export function projection(main, o, manager) {
     if (!o || typeof o !== 'object' || typeof main !== 'string') throw Error('settings-shape');
     const profiles = manager?.profiles ?? [];
     if (!Array.isArray(profiles)) throw Error('profiles-shape');
-    // Work on a copy. ST may reorder profiles in the selector before it saves them.
-    const list = [...profiles].sort((a, b) => (a.name || '').localeCompare(b.name || '', 'zh-CN')).map(p => {
-        const settings = p['custom-connection']?.settings;
-        return [p.id, settings?.custom_url ?? p['api-url'], settings?.custom_model ?? p.model, p.preset];
+    // ST may sort the selector by different display names or locales. Compare
+    // by unique identity and retain BOTH representations of the connection.
+    const list = profiles.map(p => {
+        const snapshot = p['custom-connection']?.settings;
+        return [p.id, p['api-url'], p.model, p.preset, snapshot?.custom_url, snapshot?.custom_model];
     });
+    const ids = list.map(row => row[0]);
+    const stable = ids.every(id => typeof id === 'string' && id.trim()) && new Set(ids).size === ids.length;
+    if (stable) list.sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0);
     const selected = manager?.selectedProfile || null;
-    const index = selected ? list.findIndex(p => p[0] === selected) : -1;
-    const chosen = list[index];
+    const index = selected ? list.findIndex(row => row[0] === selected) : -1;
+    const matches = selected ? list.filter(row => row[0] === selected) : [];
     const url = o.custom_url || '';
     let port = 0;
     try { port = Number(new URL(url).port) || 0; } catch {}
+    const routed = value => {
+        try { return new URL(value).origin === new URL(proxy).origin; } catch { return false; }
+    };
     const guarded = main === 'openai' && o.chat_completion_source === 'custom' &&
-        (url === proxy || chosen?.[1] === proxy);
-    // The ST profile selector can temporarily say Guard while its HTTP URL says Direct.
-    // Keep native edits possible. This is a UI warning, not a reason to drop that save.
-    const inconsistent = guarded && !!selected && (!chosen ||
-        !!chosen[1] && chosen[1] !== url ||
-        !!chosen[2] && chosen[2] !== o.custom_model ||
-        !!chosen[3] && chosen[3] !== o.preset_settings_openai);
+        (routed(url) || matches.some(row => routed(row[1]) || routed(row[4])));
+    const sameUrl = value => !value || String(value).replace(/\/$/, '') === String(url).replace(/\/$/, '');
+    const inconsistent = guarded && !!selected && (matches.length !== 1 || matches.some(row =>
+        !sameUrl(row[1]) || !sameUrl(row[4]) ||
+        (!!row[2] && row[2] !== o.custom_model) || (!!row[5] && row[5] !== o.custom_model) ||
+        (!!row[3] && row[3] !== o.preset_settings_openai)));
     const key = JSON.stringify([main, o.chat_completion_source, !!o.reverse_proxy, url,
         o.custom_model, o.preset_settings_openai, selected, list]);
     return { key, port, count: list.length, index, guarded, inconsistent };

@@ -7,7 +7,7 @@ import { guardOriginAllowed } from './origins.js';
 import { getContext } from '/scripts/st-context.js';
 import { power_user } from '/scripts/power-user.js';
 import { redisplayChat } from '/script.js';
-import { isRegenerateCommand, blockRegeneration } from './regenerate.js';
+import { isRegenerateCommand, blockRegeneration, isGuardRoute } from './regenerate.js';
 const generatePath = '/api/backends/chat-completions/generate';
 const submitted = new WeakSet();
 const types = new Set(['normal', 'swipe', 'continue']);
@@ -31,6 +31,13 @@ const eligible = c => !c.groupId && c.chatId && c.mainApi === 'openai' &&
     c.chatCompletionSettings?.custom_url === TARGET && c.chatCompletionSettings.custom_model === MODEL;
 
 // Both solo and group regeneration delete replies before the fetch guard can reject them.
+// Hosts that expose the pre-delete event can also guard programmatic retries.
+bus.on('before_regenerate', request => {
+    const c = getContext();
+    if (!request || !isGuardRoute(c)) return;
+    request.cancel = true;
+    window.toastr?.warning(c.t`18098 守护模式下请右滑生成新候选，保留原回复。`);
+});
 function guardRegenerate(event, c = getContext()) {
     if (!blockRegeneration(event, c)) return;
     window.toastr?.warning(c.t`18098 守护模式不支持“重新生成”（会先删旧回复再被拦截），请直接点击回复右侧箭头右滑（Swipe）生成新候选。`);

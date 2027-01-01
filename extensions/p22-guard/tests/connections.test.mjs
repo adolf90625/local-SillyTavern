@@ -18,7 +18,7 @@ function context(url, saved = url) {
     };
 }
 
-test('projection follows the Chinese selector order without mutating the original or retaining secrets', () => {
+test('projection follows unique IDs without mutating the original or retaining secrets', () => {
     const c = context(direct, TARGET);
     const manager = c.extensionSettings.connectionManager;
     manager.profiles[0]['secret-id'] = 'unused-reference';
@@ -56,4 +56,49 @@ test('quiet requests require a consistent local direct profile', () => {
     const c = context(direct);
     c.chatCompletionSettings.reverse_proxy = cloud;
     assert.equal(quietRoute(c), 'unavailable');
+});
+
+test('renaming and permuting equal display names leave all identities stable', () => {
+    const c = context(TARGET);
+    const m = c.extensionSettings.connectionManager;
+    const get = () => projection(c.mainApi, c.chatCompletionSettings, m);
+    const a = get();
+    m.profiles[0].name = m.profiles[1].name;
+    m.profiles.reverse();
+    assert.deepEqual(get(), a);
+    m.profiles[0].name = 'Another name';
+    assert.deepEqual(get(), a);
+    m.selectedProfile = 'b';
+    assert.notEqual(get().key, a.key);
+});
+
+test('either connection representation changing independently invalidates the confirmation', () => {
+    for (const nested of [true, false]) for (const model of [false, true]) {
+        const c = context(TARGET);
+        const m = c.extensionSettings.connectionManager;
+        const profile = m.profiles[0];
+        const snapshot = profile['custom-connection'].settings;
+        profile['api-url'] = TARGET;
+        profile.model = snapshot.custom_model = MODEL;
+        const get = () => projection(c.mainApi, c.chatCompletionSettings, m);
+        const a = get();
+        assert.equal(a.inconsistent, false);
+        if (nested) snapshot[model ? 'custom_model' : 'custom_url'] = model ? 'other' : direct;
+        else profile[model ? 'model' : 'api-url'] = model ? 'other' : direct;
+        assert.notEqual(get().key, a.key);
+        assert.equal(get().inconsistent, true);
+    }
+});
+
+test('duplicate selected IDs cannot turn the guard off by swapping the two rows', () => {
+    const c = context(direct, TARGET);
+    const m = c.extensionSettings.connectionManager;
+    m.profiles[1].id = m.selectedProfile;
+    const get = () => projection(c.mainApi, c.chatCompletionSettings, m);
+    const a = get();
+    assert.equal(a.inconsistent, true);
+    m.profiles.reverse();
+    assert.equal(get().inconsistent, true);
+    assert.notEqual(get().key, a.key);
+    assert.equal(blockRegeneration({ preventDefault() {}, stopImmediatePropagation() {} }, c), true);
 });

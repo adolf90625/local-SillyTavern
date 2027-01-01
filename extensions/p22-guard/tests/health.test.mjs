@@ -127,4 +127,29 @@ test('online polls update quarantine text and color without a warning or disconn
         assert.equal(warning.hidden, true);
         assert.equal(context.onlineStatus, 'connected');
     }
+
+    // A disconnected user stays disconnected, even after a healthy probe.
+    context.onlineStatus = 'no_connection';
+    context.extensionSettings = { connectionManager: { selectedProfile: 'first' } };
+    await window.P31Health.check();
+    assert.equal(context.onlineStatus, 'no_connection');
+    context.onlineStatus = 'connected';
+    payload = {};
+    await window.P31Health.check();
+    assert.equal(context.onlineStatus, 'no_connection');
+    context.extensionSettings.connectionManager.selectedProfile = 'second';
+    payload = online;
+    await window.P31Health.check();
+    assert.notEqual(context.onlineStatus, 'no_connection');
+
+    // Leaving Guard altogether drops any pending automatic recovery.
+    payload = {};
+    await window.P31Health.check();
+    assert.equal(context.onlineStatus, 'no_connection');
+    context.mainApi = 'other';
+    await window.P31Health.check();
+    context.mainApi = 'openai';
+    payload = online;
+    await window.P31Health.check();
+    assert.equal(context.onlineStatus, 'no_connection');
 });
